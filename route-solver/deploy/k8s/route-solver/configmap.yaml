@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: truckmoov-route-solver-config
+data:
+  GRPC_PORT: "50051"
+  MAX_WORKERS: "4"
+  SOLVER_TIME_LIMIT_SECONDS: "5"
+  LOG_LEVEL: "INFO"

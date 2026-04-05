@@ -1,0 +1,241 @@
+name: Route Solver CI/CD
+
+on:
+  pull_request:
+    paths:
+      - "route-solver/**"
+      - ".github/workflows/route-solver-cicd.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "route-solver/**"
+      - ".github/workflows/route-solver-cicd.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: route-solver-cicd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: route-solver
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: route-solver/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate proto stubs
+        run: make proto
+
+      - name: Run tests
+        run: pytest tests/ -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: validate
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build route-solver image
+        uses: docker/build-push-action@v6
+        with:
+          context: route-solver
+          file: route-solver/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: false
+          tags: truckmoov/route-solver:latest
+
+  deploy-route-solver-dev:
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: dev
+    permissions:
+      contents: read
+    env:
+      GIT_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx on runner
+        uses: docker/setup-buildx-action@v3
+
+      - name: Render kustomize bundle
+        env:
+          IMAGE_NAME: truckmoov-route-solver
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf route-solver/deploy/.rendered/route-solver
+          mkdir -p route-solver/deploy/.rendered
+          cp -R route-solver/deploy/k8s/route-solver route-solver/deploy/.rendered/route-solver
+          sed -i "s|newName: .*|newName: ${IMAGE_NAME}|" route-solver/deploy/.rendered/route-solver/kustomization.yaml
+          sed -i "s|newTag: .*|newTag: ${IMAGE_TAG}|" route-solver/deploy/.rendered/route-solver/kustomization.yaml
+
+      - name: Show rendered bundle
+        run: find route-solver/deploy/.rendered -maxdepth 3 -type f | sort
+
+      - name: Prepare SSH access
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_KEY: ${{ secrets.DEV_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEV_SSH_KEY" >"$RUNNER_TEMP/dev_ssh_key"
+          chmod 600 "$RUNNER_TEMP/dev_ssh_key"
+          ssh-keyscan -H "$DEV_SSH_HOST" >>"$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Verify deploy host and detect arch
+        id: verify-host
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_USER: ${{ secrets.DEV_SSH_USER }}
+        run: |
+          set -euo pipefail
+          ssh_opts=(
+            -i "$RUNNER_TEMP/dev_ssh_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=10
+          )
+          remote_arch=$(ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" '
+            set -eu
+            kubectl config current-context >/dev/null
+            uname -m
+          ')
+          case "$remote_arch" in
+            x86_64|amd64)
+              echo "platform=linux/amd64" >>"$GITHUB_OUTPUT"
+              ;;
+            aarch64|arm64)
+              echo "platform=linux/arm64" >>"$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported deploy host architecture: $remote_arch" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Build route-solver image
+        env:
+          ROUTE_SOLVER_IMAGE: truckmoov-route-solver:sha-${{ github.sha }}
+          ROUTE_SOLVER_IMAGE_TAR: /tmp/truckmoov-route-solver-${{ github.sha }}.tar
+          TARGET_PLATFORM: ${{ steps.verify-host.outputs.platform }}
+        run: |
+          set -euo pipefail
+          rm -f "$ROUTE_SOLVER_IMAGE_TAR"
+          docker buildx build \
+            --platform "$TARGET_PLATFORM" \
+            --progress plain \
+            --file route-solver/Dockerfile \
+            --tag "$ROUTE_SOLVER_IMAGE" \
+            --output "type=docker,dest=$ROUTE_SOLVER_IMAGE_TAR" \
+            route-solver
+
+      - name: Sync source to deploy host
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_USER: ${{ secrets.DEV_SSH_USER }}
+          DEPLOY_PATH: /var/www/truckmoov-services-py
+          SOURCE_PATH: /var/www/truckmoov-services-py/source/${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ssh_opts=(
+            -i "$RUNNER_TEMP/dev_ssh_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=10
+          )
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "[ -d \"$DEPLOY_PATH\" ] || mkdir -p \"$DEPLOY_PATH\""
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "[ -d \"$SOURCE_PATH\" ] || mkdir -p \"$SOURCE_PATH\""
+          git archive --format=tar HEAD | ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "tar -xf - -C \"$SOURCE_PATH\""
+
+      - name: Copy manifests to deploy host
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_USER: ${{ secrets.DEV_SSH_USER }}
+          MANIFEST_PATH: /var/www/truckmoov-services-py/rendered/${{ github.sha }}/route-solver
+        run: |
+          set -euo pipefail
+          ssh_opts=(
+            -i "$RUNNER_TEMP/dev_ssh_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=10
+          )
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "[ -d \"$MANIFEST_PATH\" ] || mkdir -p \"$MANIFEST_PATH\""
+          tar -C route-solver/deploy/.rendered/route-solver -czf - . | \
+            ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "tar -xzf - -C \"$MANIFEST_PATH\""
+
+      - name: Transfer and import image into k3s
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_USER: ${{ secrets.DEV_SSH_USER }}
+          ROUTE_SOLVER_IMAGE_TAR: /tmp/truckmoov-route-solver-${{ github.sha }}.tar
+          REMOTE_IMAGE_TAR: /tmp/truckmoov-route-solver-${{ github.sha }}.tar
+        run: |
+          set -euo pipefail
+          ssh_opts=(
+            -i "$RUNNER_TEMP/dev_ssh_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=10
+          )
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "cat > \"$REMOTE_IMAGE_TAR\"" < "$ROUTE_SOLVER_IMAGE_TAR"
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "
+            set -eu
+            sudo -n k3s ctr images import \"$REMOTE_IMAGE_TAR\"
+            rm -f \"$REMOTE_IMAGE_TAR\"
+          "
+          rm -f "$ROUTE_SOLVER_IMAGE_TAR"
+
+      - name: Deploy service
+        env:
+          DEV_SSH_HOST: ${{ secrets.DEV_SSH_HOST }}
+          DEV_SSH_USER: ${{ secrets.DEV_SSH_USER }}
+          MANIFEST_PATH: /var/www/truckmoov-services-py/rendered/${{ github.sha }}/route-solver
+        run: |
+          set -euo pipefail
+          ssh_opts=(
+            -i "$RUNNER_TEMP/dev_ssh_key"
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=10
+          )
+          ssh "${ssh_opts[@]}" "$DEV_SSH_USER@$DEV_SSH_HOST" "
+            set -eu
+            kubectl apply --validate=false -k \"$MANIFEST_PATH\"
+            kubectl rollout status deployment/route-solver-service -n truckmoov --timeout=300s || {
+              kubectl describe deployment route-solver-service -n truckmoov
+              kubectl logs -n truckmoov -l app.kubernetes.io/name=route-solver-service --all-containers --tail=200
+              kubectl get events -n truckmoov --sort-by=.metadata.creationTimestamp | tail -n 50
+              exit 1
+            }
+          "

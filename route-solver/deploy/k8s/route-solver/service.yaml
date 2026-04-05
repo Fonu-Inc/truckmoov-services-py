@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: route-solver-service
+  labels:
+    app.kubernetes.io/name: route-solver-service
+    app.kubernetes.io/component: backend
+spec:
+  selector:
+    app.kubernetes.io/name: route-solver-service
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc

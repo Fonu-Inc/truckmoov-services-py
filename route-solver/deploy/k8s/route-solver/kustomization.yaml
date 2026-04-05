@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: truckmoov
+resources:
+  - configmap.yaml
+  - service.yaml
+  - deployment.yaml
+images:
+  - name: route-solver-image
+    newName: truckmoov-route-solver
+    newTag: latest
+commonLabels:
+  app.kubernetes.io/part-of: truckmoov

@@ -5,6 +5,7 @@ import sys
 from concurrent import futures
 
 import grpc
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 import config
 from generated import solver_pb2, solver_pb2_grpc
@@ -92,6 +93,9 @@ def serve() -> None:
     _setup_logging()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=config.MAX_WORKERS))
     solver_pb2_grpc.add_RouteSolverServicer_to_server(RouteSolverServicer(), server)
+    health_servicer = health.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
     server.add_insecure_port(f"[::]:{config.GRPC_PORT}")
     server.start()
     log.info("server started: port=%d", config.GRPC_PORT)

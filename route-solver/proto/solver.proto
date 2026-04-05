@@ -1,6 +1,7 @@
 syntax = "proto3";
 
 package solver;
+option go_package = "github.com/truckmoov/services-go/api/proto/gen/solver/v1;solverv1";
 
 service RouteSolver {
   rpc SolvePDP(PDPRequest) returns (PDPSolution);
@@ -48,6 +49,4 @@ enum StopType {
 
 message Empty {}
 
-message HealthResponse {
-  string status = 1;
-}
+message HealthResponse { string status = 1; }

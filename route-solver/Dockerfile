@@ -34,8 +34,9 @@ COPY --from=builder /app/generated/ generated/
 
 COPY server.py config.py solver.py ./
 
-RUN useradd -r -u 1001 -s /sbin/nologin appuser && chown -R appuser:appuser /app
-USER appuser
+ARG APP_USER=deploy
+RUN useradd -r -u 1001 -s /sbin/nologin ${APP_USER} && chown -R ${APP_USER}:${APP_USER} /app
+USER ${APP_USER}
 
 EXPOSE 50051
 
