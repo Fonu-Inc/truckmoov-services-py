@@ -7,6 +7,3 @@ __pycache__/
 dist/
 build/
 
-route-solver/generated/*
-!route-solver/generated/__init__.py
-/route-solver/generated
