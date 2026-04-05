@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+*.egg-info/
+dist/
+build/
+
+route-solver/generated/*
+!route-solver/generated/__init__.py
+/route-solver/generated

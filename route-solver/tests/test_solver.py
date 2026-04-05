@@ -1,0 +1,115 @@
+import pytest
+
+from solver import Job, SolveStatus, StopType, solve_pdp
+
+
+def _flat(matrix: list[list[int]]) -> list[int]:
+    return [v for row in matrix for v in row]
+
+
+def test_single_job():
+    matrix = [
+        [0, 10, 20],
+        [10, 0, 5],
+        [20, 5, 0],
+    ]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    result = solve_pdp(_flat(matrix), 3, jobs)
+
+    assert result.status == SolveStatus.SUCCESS
+    assert len(result.ordered_stops) == 2
+    assert result.ordered_stops[0].index == 1
+    assert result.ordered_stops[0].stop_type == StopType.PICKUP
+    assert result.ordered_stops[1].index == 2
+    assert result.ordered_stops[1].stop_type == StopType.DELIVERY
+
+
+def test_multiple_jobs_interleaving():
+    # Layout (rough distances):
+    # 0=depot, 1=P1, 2=P2, 3=D1, 4=P3, 5=D2, 6=D3
+    # Optimal: P1,P2,D1,P3,D2,D3 beats P1,D1,P2,D2,P3,D3
+    INF = 9999
+    matrix = [
+        [0,   2,   3,  20,   5,  25,  30],
+        [2,   0,   1,   4,   8,  20,  25],
+        [3,   1,   0,   3,   7,   5,  22],
+        [20,  4,   3,   0,   6,  18,  10],
+        [5,   8,   7,   6,   0,   3,   4],
+        [25, 20,   5,  18,   3,   0,   2],
+        [30, 25,  22,  10,   4,   2,   0],
+    ]
+    jobs = [
+        Job(id="j1", pickup_index=1, delivery_index=3),
+        Job(id="j2", pickup_index=2, delivery_index=5),
+        Job(id="j3", pickup_index=4, delivery_index=6),
+    ]
+    result = solve_pdp(_flat(matrix), 7, jobs)
+
+    assert result.status == SolveStatus.SUCCESS
+    assert len(result.ordered_stops) == 6
+
+    naive_duration = (
+        matrix[0][1] + matrix[1][3] +
+        matrix[3][2] + matrix[2][5] +
+        matrix[5][4] + matrix[4][6]
+    )
+    assert result.total_duration < naive_duration
+
+
+def test_precedence_constraint():
+    import random
+    random.seed(42)
+    n = 8
+    base = [[random.randint(1, 50) for _ in range(n)] for _ in range(n)]
+    for i in range(n):
+        base[i][i] = 0
+
+    jobs = [
+        Job(id="j1", pickup_index=1, delivery_index=2),
+        Job(id="j2", pickup_index=3, delivery_index=4),
+        Job(id="j3", pickup_index=5, delivery_index=6),
+    ]
+    result = solve_pdp(_flat(base), n, jobs)
+    assert result.status == SolveStatus.SUCCESS
+
+    visit_order: dict[str, dict[StopType, int]] = {}
+    for pos, stop in enumerate(result.ordered_stops):
+        visit_order.setdefault(stop.job_id, {})[stop.stop_type] = pos
+
+    for job in jobs:
+        jid = job.id
+        assert visit_order[jid][StopType.PICKUP] < visit_order[jid][StopType.DELIVERY], (
+            f"pickup before delivery violated for {jid}"
+        )
+
+
+def test_empty_jobs():
+    matrix = [0]
+    result = solve_pdp(matrix, 1, [])
+    assert result.status == SolveStatus.SUCCESS
+    assert result.ordered_stops == []
+    assert result.total_duration == 0
+
+
+def test_capacity_constraint():
+    n = 7
+    matrix = [[abs(i - j) * 5 for j in range(n)] for i in range(n)]
+    jobs = [
+        Job(id="j1", pickup_index=1, delivery_index=4, demand=1),
+        Job(id="j2", pickup_index=2, delivery_index=5, demand=1),
+        Job(id="j3", pickup_index=3, delivery_index=6, demand=1),
+    ]
+    result = solve_pdp(_flat(matrix), n, jobs, vehicle_capacity=2)
+
+    assert result.status == SolveStatus.SUCCESS
+
+    pickup_indices = {j.pickup_index for j in jobs}
+    delivery_indices = {j.delivery_index for j in jobs}
+    in_vehicle = 0
+
+    for stop in result.ordered_stops:
+        if stop.index in pickup_indices:
+            in_vehicle += 1
+        elif stop.index in delivery_indices:
+            in_vehicle -= 1
+        assert in_vehicle <= 2, f"capacity exceeded: {in_vehicle} at stop {stop.index}"

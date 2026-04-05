@@ -1,0 +1,45 @@
+FROM python:3.12-slim AS builder
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG GRPC_HEALTH_PROBE_VERSION=v0.4.28
+RUN curl -fsSL \
+    https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-amd64 \
+    -o /usr/local/bin/grpc_health_probe && \
+    chmod +x /usr/local/bin/grpc_health_probe
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+COPY proto/ proto/
+COPY generated/ generated/
+RUN PYTHONPATH=/install/lib/python3.12/site-packages python -m grpc_tools.protoc \
+    -I proto \
+    --python_out=generated \
+    --grpc_python_out=generated \
+    proto/solver.proto && \
+    sed -i 's/^import solver_pb2/from generated import solver_pb2/' generated/solver_pb2_grpc.py
+
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY --from=builder /usr/local/bin/grpc_health_probe /usr/local/bin/grpc_health_probe
+COPY --from=builder /install /usr/local
+COPY --from=builder /app/generated/ generated/
+
+COPY server.py config.py solver.py ./
+
+RUN useradd -r -u 1001 -s /sbin/nologin appuser && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 50051
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["grpc_health_probe", "-addr=:50051"]
+
+ENTRYPOINT ["python", "server.py"]
