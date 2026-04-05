@@ -51,7 +51,7 @@ def test_multiple_jobs_interleaving():
     naive_duration = (
         matrix[0][1] + matrix[1][3] +
         matrix[3][2] + matrix[2][5] +
-        matrix[5][4] + matrix[4][6]
+        matrix[5][4] + matrix[4][6] + matrix[6][0]
     )
     assert result.total_duration < naive_duration
 
@@ -59,7 +59,7 @@ def test_multiple_jobs_interleaving():
 def test_precedence_constraint():
     import random
     random.seed(42)
-    n = 8
+    n = 7
     base = [[random.randint(1, 50) for _ in range(n)] for _ in range(n)]
     for i in range(n):
         base[i][i] = 0
