@@ -88,13 +88,12 @@ def solve_pdp(
     params = _build_search_params(time_limit_seconds)
     assignment = routing.SolveWithParameters(params)
 
-    if routing.status() == pywrapcp.RoutingModel.ROUTING_NOT_SOLVED:
-        return SolveResult(status=SolveStatus.NO_SOLUTION)
-
-    if routing.status() == pywrapcp.RoutingModel.ROUTING_FAIL_TIMEOUT:
-        return SolveResult(status=SolveStatus.TIMEOUT)
+    _ROUTING_FAIL_TIMEOUT = 4
 
     if assignment is None:
+        status = routing.status()
+        if status == _ROUTING_FAIL_TIMEOUT:
+            return SolveResult(status=SolveStatus.TIMEOUT)
         return SolveResult(status=SolveStatus.NO_SOLUTION)
 
     return _extract_solution(manager, routing, assignment, duration_dim, jobs)
