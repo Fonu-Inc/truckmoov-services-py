@@ -3,6 +3,7 @@ import logging
 import signal
 import sys
 from concurrent import futures
+from datetime import datetime, timezone
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
@@ -28,11 +29,16 @@ def _setup_logging() -> None:
 
     class JsonFormatter(logging.Formatter):
         def format(self, record: logging.LogRecord) -> str:
-            return json.dumps({
-                "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S"),
+            entry = {
+                "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
                 "level": record.levelname,
-                "message": record.getMessage(),
-            })
+                "msg": record.getMessage(),
+                "service": "route-solver-service",
+                "logger": record.name,
+            }
+            if record.exc_info:
+                entry["stack"] = self.formatException(record.exc_info)
+            return json.dumps(entry)
 
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
