@@ -10,7 +10,7 @@ from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 import config
 from generated import solver_pb2, solver_pb2_grpc
-from solver import Job, SolveStatus, StopType, solve_pdp
+from solver import InvalidSolveRequestError, Job, SolveStatus, StopType, solve_pdp
 
 _STATUS_MAP = {
     SolveStatus.SUCCESS: solver_pb2.SUCCESS,
@@ -48,6 +48,45 @@ def _setup_logging() -> None:
 
 log = logging.getLogger(__name__)
 
+_HEALTH_METHOD_PREFIX = "/grpc.health.v1.Health/"
+
+
+class AuthInterceptor(grpc.ServerInterceptor):
+    """Checks a shared-secret bearer token on every call except Health.
+
+    See config.ROUTE_SOLVER_AUTH_TOKEN for why an unset token warns and
+    allows rather than failing closed.
+    """
+
+    def __init__(self, token: str):
+        self._token = token
+        self._warned_unconfigured = False
+
+        def _reject(_ignored_request, context):
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "missing or invalid authorization")
+
+        self._reject_unary_unary = grpc.unary_unary_rpc_method_handler(_reject)
+
+    def intercept_service(self, continuation, handler_call_details):
+        if handler_call_details.method.startswith(_HEALTH_METHOD_PREFIX):
+            return continuation(handler_call_details)
+
+        if not self._token:
+            if not self._warned_unconfigured:
+                log.warning(
+                    "route_solver_auth_unconfigured: ROUTE_SOLVER_AUTH_TOKEN is unset — "
+                    "accepting all requests. Set it (identically) on this service and on "
+                    "dispatch to enable authentication."
+                )
+                self._warned_unconfigured = True
+            return continuation(handler_call_details)
+
+        metadata = dict(handler_call_details.invocation_metadata or [])
+        if metadata.get("authorization") != f"Bearer {self._token}":
+            return self._reject_unary_unary
+
+        return continuation(handler_call_details)
+
 
 class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
     def SolvePDP(self, request, context):
@@ -66,14 +105,18 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
 
         log.info("solving pdp: jobs=%d matrix_size=%d", len(jobs), request.matrix_size)
 
-        result = solve_pdp(
-            duration_matrix=list(request.duration_matrix),
-            matrix_size=request.matrix_size,
-            jobs=jobs,
-            vehicle_capacity=capacity,
-            max_route_duration=max_duration,
-            time_limit_seconds=config.SOLVER_TIME_LIMIT_SECONDS,
-        )
+        try:
+            result = solve_pdp(
+                duration_matrix=list(request.duration_matrix),
+                matrix_size=request.matrix_size,
+                jobs=jobs,
+                vehicle_capacity=capacity,
+                max_route_duration=max_duration,
+                time_limit_seconds=config.SOLVER_TIME_LIMIT_SECONDS,
+                max_matrix_size=config.MAX_MATRIX_SIZE,
+            )
+        except InvalidSolveRequestError as err:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(err))
 
         log.info("solve complete: status=%s total_duration=%d", result.status.value, result.total_duration)
 
@@ -97,7 +140,14 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
 
 def serve() -> None:
     _setup_logging()
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=config.MAX_WORKERS))
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=config.MAX_WORKERS),
+        interceptors=[AuthInterceptor(config.ROUTE_SOLVER_AUTH_TOKEN)],
+        options=[
+            ("grpc.max_receive_message_length", config.MAX_MESSAGE_LENGTH_BYTES),
+            ("grpc.max_send_message_length", config.MAX_MESSAGE_LENGTH_BYTES),
+        ],
+    )
     solver_pb2_grpc.add_RouteSolverServicer_to_server(RouteSolverServicer(), server)
     health_servicer = health.HealthServicer()
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)

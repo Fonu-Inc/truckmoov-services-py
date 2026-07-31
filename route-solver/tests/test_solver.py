@@ -1,6 +1,6 @@
 import pytest
 
-from solver import Job, SolveStatus, StopType, solve_pdp
+from solver import InvalidSolveRequestError, Job, SolveStatus, StopType, solve_pdp
 
 
 def _flat(matrix: list[list[int]]) -> list[int]:
@@ -113,3 +113,43 @@ def test_capacity_constraint():
         elif stop.index in delivery_indices:
             in_vehicle -= 1
         assert in_vehicle <= 2, f"capacity exceeded: {in_vehicle} at stop {stop.index}"
+
+
+def test_rejects_mismatched_matrix_size():
+    # matrix_size=3 implies a 9-element flat matrix; only 4 supplied.
+    with pytest.raises(InvalidSolveRequestError, match="does not match"):
+        solve_pdp([1, 2, 3, 4], 3, [Job(id="j1", pickup_index=0, delivery_index=1)])
+
+
+def test_rejects_out_of_range_pickup_index():
+    matrix = [[0, 1, 2], [1, 0, 1], [2, 1, 0]]
+    with pytest.raises(InvalidSolveRequestError, match="out of range"):
+        solve_pdp(_flat(matrix), 3, [Job(id="j1", pickup_index=5, delivery_index=1)])
+
+
+def test_rejects_out_of_range_delivery_index():
+    matrix = [[0, 1, 2], [1, 0, 1], [2, 1, 0]]
+    with pytest.raises(InvalidSolveRequestError, match="out of range"):
+        solve_pdp(_flat(matrix), 3, [Job(id="j1", pickup_index=0, delivery_index=-1)])
+
+
+def test_rejects_negative_demand():
+    matrix = [[0, 1, 2], [1, 0, 1], [2, 1, 0]]
+    with pytest.raises(InvalidSolveRequestError, match="non-negative"):
+        solve_pdp(_flat(matrix), 3, [Job(id="j1", pickup_index=0, delivery_index=1, demand=-1)])
+
+
+def test_rejects_matrix_size_over_the_configured_maximum():
+    with pytest.raises(InvalidSolveRequestError, match="exceeds the maximum"):
+        solve_pdp([0] * 4, 2, [], max_matrix_size=1)
+
+
+def test_accepts_zero_capacity_and_zero_duration_as_defaults():
+    # Regression guard: 0 means "use the default," not "invalid" — this must
+    # keep working exactly like the pre-validation behavior these other
+    # tests already rely on (vehicle_capacity=0, max_route_duration=0 are
+    # both the implicit default in every test above that doesn't pass them).
+    matrix = [[0, 10, 20], [10, 0, 5], [20, 5, 0]]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    result = solve_pdp(_flat(matrix), 3, jobs, vehicle_capacity=0, max_route_duration=0)
+    assert result.status == SolveStatus.SUCCESS

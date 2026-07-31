@@ -41,6 +41,38 @@ class SolveResult:
     total_duration: int = 0
 
 
+class InvalidSolveRequestError(ValueError):
+    """Raised for malformed input — mapped to INVALID_ARGUMENT at the gRPC layer."""
+
+
+DEFAULT_MAX_MATRIX_SIZE = 200
+
+
+def _validate_solve_request(
+    duration_matrix: list[int],
+    matrix_size: int,
+    jobs: list[Job],
+    max_matrix_size: int,
+) -> None:
+    if matrix_size < 0:
+        raise InvalidSolveRequestError(f"matrix_size must be non-negative, got {matrix_size}")
+    if matrix_size > max_matrix_size:
+        raise InvalidSolveRequestError(f"matrix_size {matrix_size} exceeds the maximum of {max_matrix_size}")
+    if len(duration_matrix) != matrix_size * matrix_size:
+        raise InvalidSolveRequestError(
+            f"duration_matrix length {len(duration_matrix)} does not match "
+            f"matrix_size {matrix_size} (expected {matrix_size * matrix_size})"
+        )
+    for job in jobs:
+        for index, label in ((job.pickup_index, "pickup_index"), (job.delivery_index, "delivery_index")):
+            if not (0 <= index < matrix_size):
+                raise InvalidSolveRequestError(
+                    f"job {job.id!r} {label} {index} is out of range for matrix_size {matrix_size}"
+                )
+        if job.demand < 0:
+            raise InvalidSolveRequestError(f"job {job.id!r} demand must be non-negative, got {job.demand}")
+
+
 def solve_pdp(
     duration_matrix: list[int],
     matrix_size: int,
@@ -48,7 +80,10 @@ def solve_pdp(
     vehicle_capacity: int = 0,
     max_route_duration: int = 0,
     time_limit_seconds: int = 5,
+    max_matrix_size: int = DEFAULT_MAX_MATRIX_SIZE,
 ) -> SolveResult:
+    _validate_solve_request(duration_matrix, matrix_size, jobs, max_matrix_size)
+
     if not jobs:
         return SolveResult(status=SolveStatus.SUCCESS)
 
