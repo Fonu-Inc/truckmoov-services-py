@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import signal
@@ -82,7 +83,8 @@ class AuthInterceptor(grpc.ServerInterceptor):
             return continuation(handler_call_details)
 
         metadata = dict(handler_call_details.invocation_metadata or [])
-        if metadata.get("authorization") != f"Bearer {self._token}":
+        presented = metadata.get("authorization", "")
+        if not hmac.compare_digest(presented, f"Bearer {self._token}"):
             return self._reject_unary_unary
 
         return continuation(handler_call_details)
