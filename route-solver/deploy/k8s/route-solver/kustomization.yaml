@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: truckmoov
 resources:
   - configmap.yaml
+  - secret.yaml
   - service.yaml
   - deployment.yaml
 images:

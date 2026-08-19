@@ -26,6 +26,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: truckmoov-route-solver-config
+          env:
+            - name: ROUTE_SOLVER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: truckmoov-route-solver-secrets
+                  key: ROUTE_SOLVER_AUTH_TOKEN
           readinessProbe:
             exec:
               command: ["/usr/local/bin/grpc_health_probe", "-addr=:50051"]

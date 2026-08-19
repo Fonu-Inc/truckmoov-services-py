@@ -1,4 +1,4 @@
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a AS builder
 
 WORKDIR /app
 
@@ -11,8 +11,8 @@ RUN curl -fsSL \
     -o /usr/local/bin/grpc_health_probe && \
     chmod +x /usr/local/bin/grpc_health_probe
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+COPY requirements.lock .
+RUN pip install --no-cache-dir --prefix=/install --require-hashes -r requirements.lock
 
 COPY proto/ proto/
 COPY generated/ generated/
@@ -24,7 +24,7 @@ RUN PYTHONPATH=/install/lib/python3.12/site-packages python -m grpc_tools.protoc
     sed -i 's/^import solver_pb2/from generated import solver_pb2/' generated/solver_pb2_grpc.py
 
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a
 
 WORKDIR /app
 

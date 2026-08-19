@@ -3,13 +3,16 @@ import json
 import logging
 import signal
 import sys
+import time
 from concurrent import futures
 from datetime import datetime, timezone
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from prometheus_client import start_http_server
 
 import config
+import metrics
 from generated import solver_pb2, solver_pb2_grpc
 from solver import InvalidSolveRequestError, Job, SolveStatus, StopType, solve_pdp
 
@@ -55,12 +58,14 @@ _HEALTH_METHOD_PREFIX = "/grpc.health.v1.Health/"
 class AuthInterceptor(grpc.ServerInterceptor):
     """Checks a shared-secret bearer token on every call except Health.
 
-    See config.ROUTE_SOLVER_AUTH_TOKEN for why an unset token warns and
-    allows rather than failing closed.
+    Fails closed: when ``token`` is unset, every non-Health RPC is rejected
+    unless ``auth_optional`` is True, in which case requests are allowed with a
+    loud warning (rollout-only opt-out). See config.AUTH_OPTIONAL.
     """
 
-    def __init__(self, token: str):
+    def __init__(self, token: str, auth_optional: bool = False):
         self._token = token
+        self._auth_optional = auth_optional
         self._warned_unconfigured = False
 
         def _reject(_ignored_request, context):
@@ -73,11 +78,15 @@ class AuthInterceptor(grpc.ServerInterceptor):
             return continuation(handler_call_details)
 
         if not self._token:
+            if not self._auth_optional:
+                # Fail closed: token unset and no explicit opt-out.
+                return self._reject_unary_unary
             if not self._warned_unconfigured:
                 log.warning(
-                    "route_solver_auth_unconfigured: ROUTE_SOLVER_AUTH_TOKEN is unset — "
-                    "accepting all requests. Set it (identically) on this service and on "
-                    "dispatch to enable authentication."
+                    "route_solver_auth_disabled: ROUTE_SOLVER_AUTH_TOKEN is unset and "
+                    "AUTH_OPTIONAL=true — accepting ALL requests without authentication. "
+                    "This is a rollout-only opt-out; set the token (identically) on this "
+                    "service and on dispatch, then remove AUTH_OPTIONAL."
                 )
                 self._warned_unconfigured = True
             return continuation(handler_call_details)
@@ -107,6 +116,7 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
 
         log.info("solving pdp: jobs=%d matrix_size=%d", len(jobs), request.matrix_size)
 
+        start = time.perf_counter()
         try:
             result = solve_pdp(
                 duration_matrix=list(request.duration_matrix),
@@ -118,8 +128,12 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
                 max_matrix_size=config.MAX_MATRIX_SIZE,
             )
         except InvalidSolveRequestError as err:
+            metrics.SOLVE_STATUS_TOTAL.labels(status="INVALID_ARGUMENT").inc()
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(err))
+        finally:
+            metrics.SOLVE_DURATION_SECONDS.observe(time.perf_counter() - start)
 
+        metrics.SOLVE_STATUS_TOTAL.labels(status=result.status.value).inc()
         log.info("solve complete: status=%s total_duration=%d", result.status.value, result.total_duration)
 
         return solver_pb2.PDPSolution(
@@ -142,9 +156,18 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
 
 def serve() -> None:
     _setup_logging()
+
+    if not config.ROUTE_SOLVER_AUTH_TOKEN and not config.AUTH_OPTIONAL:
+        log.error(
+            "route_solver_auth_unconfigured: ROUTE_SOLVER_AUTH_TOKEN is unset. Refusing to "
+            "start. Set the token (identically) on this service and on dispatch, or set "
+            "AUTH_OPTIONAL=true to explicitly run without authentication (rollout only)."
+        )
+        raise SystemExit(1)
+
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=config.MAX_WORKERS),
-        interceptors=[AuthInterceptor(config.ROUTE_SOLVER_AUTH_TOKEN)],
+        interceptors=[AuthInterceptor(config.ROUTE_SOLVER_AUTH_TOKEN, config.AUTH_OPTIONAL)],
         options=[
             ("grpc.max_receive_message_length", config.MAX_MESSAGE_LENGTH_BYTES),
             ("grpc.max_send_message_length", config.MAX_MESSAGE_LENGTH_BYTES),
@@ -157,6 +180,9 @@ def serve() -> None:
     server.add_insecure_port(f"[::]:{config.GRPC_PORT}")
     server.start()
     log.info("server started: port=%d", config.GRPC_PORT)
+
+    start_http_server(config.METRICS_PORT)
+    log.info("metrics endpoint started: port=%d", config.METRICS_PORT)
 
     stop_event = [False]
 
