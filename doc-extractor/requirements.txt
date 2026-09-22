@@ -1,0 +1,7 @@
+paddleocr>=2.9.0
+paddlepaddle>=2.6.0
+pillow>=10.0.0
+pypdfium2>=4.30.0
+numpy>=1.26.0
+prometheus-client>=0.20.0
+pytest>=8.0.0

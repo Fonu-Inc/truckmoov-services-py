@@ -1,0 +1,197 @@
+import base64
+import binascii
+import hmac
+import json
+import logging
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from prometheus_client import start_http_server
+
+import config
+import metrics
+from extraction import extract_fields, reconcile
+from ocr import ENGINE, UnsupportedDocumentError, engine_version, read_document
+
+logger = logging.getLogger("doc-extractor")
+
+
+def _setup_logging() -> None:
+    level = getattr(logging, config.LOG_LEVEL.upper(), logging.INFO)
+
+    class JsonFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord) -> str:
+            entry = {
+                "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ),
+                "level": record.levelname,
+                "msg": record.getMessage(),
+                "service": "doc-extractor-service",
+            }
+            return json.dumps(entry)
+
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    logging.basicConfig(level=level, handlers=[handler], force=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:  # noqa: N802 - name fixed by BaseHTTPRequestHandler
+        if self.path == "/health":
+            self._respond(200, {"status": "ok", "engine": ENGINE})
+            return
+        self._respond(404, {"message": "Not found"})
+
+    def do_POST(self) -> None:  # noqa: N802 - name fixed by BaseHTTPRequestHandler
+        if self.path != "/extract":
+            self._respond(404, {"message": "Not found"})
+            return
+
+        if not self._authorised():
+            self._respond(401, {"message": "Unauthorised"})
+            return
+
+        try:
+            payload = self._read_json()
+        except ValueError as error:
+            self._respond(400, {"message": str(error)})
+            return
+
+        started = time.monotonic()
+        try:
+            result = self._extract(payload)
+        except UnsupportedDocumentError as error:
+            metrics.EXTRACTION_TOTAL.labels(result="unsupported").inc()
+            self._respond(400, {"message": str(error)})
+            return
+        except Exception as error:  # noqa: BLE001 - reported, never raised at the caller
+            metrics.EXTRACTION_TOTAL.labels(result="failed").inc()
+            logger.error(f"extraction_failed:{error}")
+            self._respond(503, {"message": "Extraction failed"})
+            return
+        finally:
+            metrics.EXTRACTION_DURATION_SECONDS.observe(time.monotonic() - started)
+
+        metrics.EXTRACTION_TOTAL.labels(result="ok").inc()
+        self._respond(200, result)
+
+    def _extract(self, payload: dict) -> dict:
+        content = _decode(payload)
+        first, second = read_document(content, payload["mimeType"])
+        fields = reconcile(extract_fields(first.lines), extract_fields(second.lines))
+
+        for field in fields:
+            if field.confidence == 0.0 and field.value is not None:
+                metrics.FIELD_DISAGREEMENT_TOTAL.labels(field=field.field).inc()
+
+        return {
+            "documentId": payload["documentId"],
+            "documentType": payload["documentType"],
+            "engine": ENGINE,
+            "engineVersion": engine_version(),
+            "extractedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "fields": [
+                {
+                    "field": field.field,
+                    "value": field.value,
+                    # Capped by how sure the engine was overall: a clean mapping
+                    # over a barely-legible scan is still a barely-legible scan.
+                    "confidence": round(
+                        min(field.confidence, first.mean_confidence or 0.0), 3
+                    ),
+                }
+                for field in fields
+            ],
+        }
+
+    def _authorised(self) -> bool:
+        if not config.DOC_EXTRACTOR_AUTH_TOKEN:
+            return config.AUTH_OPTIONAL
+
+        header = self.headers.get("authorization", "")
+        prefix = "bearer "
+        if not header.lower().startswith(prefix):
+            return False
+        return hmac.compare_digest(
+            header[len(prefix) :].strip(), config.DOC_EXTRACTOR_AUTH_TOKEN
+        )
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("content-length") or 0)
+        if length <= 0:
+            raise ValueError("A request body is required")
+        # Bounded before reading: the body carries a document, and an
+        # unbounded read is how one request takes the process down.
+        if length > config.MAX_DOCUMENT_BYTES * 2:
+            raise ValueError("The document is too large")
+
+        try:
+            payload = json.loads(self.rfile.read(length))
+        except json.JSONDecodeError as error:
+            raise ValueError("The request body is not valid JSON") from error
+
+        for key in ("documentId", "documentType", "mimeType", "contentBase64"):
+            if not isinstance(payload.get(key), str) or not payload[key]:
+                raise ValueError(f"{key} is required")
+
+        return payload
+
+    def _respond(self, status: int, body: dict) -> None:
+        encoded = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, *_args) -> None:
+        """Silences the default stderr access log; this service logs as JSON."""
+
+
+def _decode(payload: dict) -> bytes:
+    try:
+        content = base64.b64decode(payload["contentBase64"], validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise UnsupportedDocumentError("The document is not valid base64") from error
+
+    if not content:
+        raise UnsupportedDocumentError("The document is empty")
+    if len(content) > config.MAX_DOCUMENT_BYTES:
+        raise UnsupportedDocumentError("The document is too large")
+    return content
+
+
+def main() -> None:
+    _setup_logging()
+
+    if not config.DOC_EXTRACTOR_AUTH_TOKEN and not config.AUTH_OPTIONAL:
+        logger.error(
+            "doc_extractor_auth_token_unset: refusing to start. "
+            "Identity documents pass through this service."
+        )
+        sys.exit(1)
+    if not config.DOC_EXTRACTOR_AUTH_TOKEN:
+        logger.warning("doc_extractor_auth_disabled: AUTH_OPTIONAL is set")
+
+    start_http_server(config.METRICS_PORT)
+    server = ThreadingHTTPServer(("0.0.0.0", config.HTTP_PORT), Handler)
+
+    def shutdown(*_args) -> None:
+        logger.info("doc_extractor_stopping")
+        server.shutdown()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    logger.info(f"doc_extractor_listening:port={config.HTTP_PORT}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

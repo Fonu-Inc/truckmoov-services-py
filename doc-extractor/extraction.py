@@ -1,0 +1,203 @@
+"""Turns OCR text lines into the fields onboarding asks about.
+
+Kept free of any OCR dependency so the mapping can be tested against real
+Nigerian document wording without a model installed, and so a change of engine
+never means rewriting the part that decides what a field means.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Callable, Iterable, Sequence
+
+FIELDS = (
+    "organization_name",
+    "rc_number",
+    "tax_identification_number",
+    "identification_number",
+    "address",
+    "issued_on",
+)
+
+# A label is only trusted when it sits on, or immediately before, the value.
+# Scanning the whole page for a loose number pattern is what produces the
+# confident nonsense that makes an extraction worse than no extraction.
+_LOOKAHEAD_LINES = 2
+
+_RC_PATTERN = re.compile(r"\b(?:RC|BN|IT)[\s\-/]?(\d{4,10})\b", re.IGNORECASE)
+_TIN_PATTERN = re.compile(r"\b(\d{8,15}(?:-\d{4})?)\b")
+_NIN_PATTERN = re.compile(r"\b(\d{11})\b")
+_DATE_PATTERN = re.compile(
+    r"\b(\d{1,2}[/\-\s](?:\d{1,2}|[A-Za-z]{3,9})[/\-\s]\d{2,4})\b"
+)
+
+_LABELS = {
+    "organization_name": ("company name", "name of company", "business name", "registered name"),
+    "rc_number": ("rc number", "rc no", "registration number", "company number"),
+    "tax_identification_number": ("tin", "tax identification", "taxpayer identification"),
+    "identification_number": ("nin", "national identification", "identification number"),
+    "address": ("address", "registered address", "office address", "service address"),
+    "issued_on": ("date of issue", "issued on", "issue date", "date issued"),
+}
+
+
+@dataclass(frozen=True)
+class ExtractedField:
+    field: str
+    value: str | None
+    confidence: float
+
+
+def extract_fields(lines: Sequence[str]) -> list[ExtractedField]:
+    """Best reading of each field from one OCR pass."""
+    cleaned = [_collapse(line) for line in lines if _collapse(line)]
+
+    return [
+        ExtractedField(field, *_read(field, cleaned))
+        for field in FIELDS
+    ]
+
+
+def reconcile(
+    first: Sequence[ExtractedField], second: Sequence[ExtractedField]
+) -> list[ExtractedField]:
+    """Keeps only what two passes over different renderings agreed on.
+
+    A single pass reports a confidence the engine invented about itself. Two
+    passes over the same page preprocessed differently disagree exactly where
+    the read was marginal, which is the signal worth acting on: a field the
+    passes read differently scores zero and can never reach a decision.
+    """
+    by_field = {entry.field: entry for entry in second}
+
+    reconciled: list[ExtractedField] = []
+    for entry in first:
+        other = by_field.get(entry.field)
+        if other is not None and other.value == entry.value and entry.value is not None:
+            reconciled.append(
+                ExtractedField(entry.field, entry.value, min(entry.confidence, other.confidence))
+            )
+        elif entry.value is None and (other is None or other.value is None):
+            reconciled.append(ExtractedField(entry.field, None, 0.0))
+        else:
+            reconciled.append(ExtractedField(entry.field, entry.value, 0.0))
+
+    return reconciled
+
+
+def _read(field: str, lines: Sequence[str]) -> tuple[str | None, float]:
+    labelled = _near_label(field, lines)
+    if labelled is not None:
+        return labelled, 0.9
+
+    fallback = _FALLBACKS.get(field)
+    if fallback is None:
+        return None, 0.0
+
+    value = fallback(lines)
+    # An unlabelled hit is a guess from shape alone, and is scored as one.
+    return (value, 0.5) if value else (None, 0.0)
+
+
+def _near_label(field: str, lines: Sequence[str]) -> str | None:
+    reader = _VALUE_READERS[field]
+
+    for index, line in enumerate(lines):
+        lowered = line.lower()
+        if not any(label in lowered for label in _LABELS[field]):
+            continue
+
+        for candidate in lines[index : index + _LOOKAHEAD_LINES + 1]:
+            is_label_line = candidate is line
+            # Labels delimit values. A following line that announces a
+            # different field is the start of that field, not the value of
+            # this one, and reading it as this one is how a company name comes
+            # back as an RC number.
+            if not is_label_line and _labels_another_field(candidate, field):
+                break
+
+            value = reader(candidate, is_label_line=is_label_line)
+            if value:
+                return value
+
+    return None
+
+
+def _labels_another_field(line: str, field: str) -> bool:
+    lowered = line.lower()
+    return any(
+        label in lowered
+        for other, labels in _LABELS.items()
+        if other != field
+        for label in labels
+    )
+
+
+def _read_rc(line: str, is_label_line: bool = False) -> str | None:
+    match = _RC_PATTERN.search(line)
+    return f"RC{match.group(1)}" if match else None
+
+
+def _read_tin(line: str, is_label_line: bool = False) -> str | None:
+    match = _TIN_PATTERN.search(line)
+    return match.group(1) if match else None
+
+
+def _read_nin(line: str, is_label_line: bool = False) -> str | None:
+    match = _NIN_PATTERN.search(line)
+    return match.group(1) if match else None
+
+
+def _read_date(line: str, is_label_line: bool = False) -> str | None:
+    match = _DATE_PATTERN.search(line)
+    return match.group(1) if match else None
+
+
+def _read_text(line: str, is_label_line: bool = False) -> str | None:
+    """The value written after a label, or the whole line when it stands alone."""
+    if is_label_line:
+        _, separator, tail = line.partition(":")
+        candidate = tail if separator else ""
+    else:
+        candidate = line
+
+    candidate = _collapse(candidate)
+    if len(candidate) < 3:
+        return None
+    # A second label is not a value.
+    if candidate.endswith(":"):
+        return None
+    return candidate
+
+
+_VALUE_READERS: dict[str, Callable[..., str | None]] = {
+    "organization_name": _read_text,
+    "rc_number": _read_rc,
+    "tax_identification_number": _read_tin,
+    "identification_number": _read_nin,
+    "address": _read_text,
+    "issued_on": _read_date,
+}
+
+
+def _first_match(pattern: re.Pattern[str], lines: Iterable[str]) -> str | None:
+    for line in lines:
+        match = pattern.search(line)
+        if match:
+            return match.group(1)
+    return None
+
+
+_FALLBACKS: dict[str, Callable[[Sequence[str]], str | None]] = {
+    # An RC number carries its own prefix, so it is recognisable without a
+    # label. A bare number is not, which is why TIN and NIN have no fallback.
+    "rc_number": lambda lines: (
+        f"RC{value}" if (value := _first_match(_RC_PATTERN, lines)) else None
+    ),
+    "issued_on": lambda lines: _first_match(_DATE_PATTERN, lines),
+}
+
+
+def _collapse(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
