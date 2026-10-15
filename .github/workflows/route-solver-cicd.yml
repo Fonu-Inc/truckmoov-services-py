@@ -38,16 +38,9 @@ jobs:
         run: pip install --require-hashes -r requirements.lock
 
       - name: Lint (ruff)
-        continue-on-error: true
         run: |
           pip install ruff
-          ruff check .
-
-      - name: Type check (mypy)
-        continue-on-error: true
-        run: |
-          pip install mypy
-          mypy --ignore-missing-imports server.py config.py solver.py metrics.py
+          ruff check . --exclude generated
 
       - name: Generate proto stubs
         run: make proto

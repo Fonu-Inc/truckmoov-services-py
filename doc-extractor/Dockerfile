@@ -13,6 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server.py config.py extraction.py ocr.py metrics.py ./
 
+# Models baked in at build: the runtime user has no writable home to download to.
+ENV HOME=/app
+RUN python -c "from ocr import _reader; _reader()"
+
 ARG APP_USER=deploy
 RUN useradd -r -u 1001 -s /sbin/nologin ${APP_USER} && chown -R ${APP_USER}:${APP_USER} /app
 USER ${APP_USER}

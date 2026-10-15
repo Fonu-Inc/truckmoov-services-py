@@ -4,7 +4,6 @@ from enum import Enum
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 DEFAULT_MAX_DURATION = 8 * 3600
-DEFAULT_CAPACITY = 10_000
 
 
 class SolveStatus(Enum):
@@ -71,6 +70,13 @@ def _validate_solve_request(
                 )
         if job.demand < 0:
             raise InvalidSolveRequestError(f"job {job.id!r} demand must be non-negative, got {job.demand}")
+    # OR-Tools visits every node exactly once and node 0 is the driver: a job on node 0 segfaults
+    # the process, and a shared or unused node breaks the stop mapping.
+    stops = sorted(index for job in jobs for index in (job.pickup_index, job.delivery_index))
+    if jobs and stops != list(range(1, matrix_size)):
+        raise InvalidSolveRequestError(
+            "every node 1..matrix_size-1 must be exactly one pickup or delivery; node 0 is the driver"
+        )
 
 
 def solve_pdp(
@@ -89,14 +95,11 @@ def solve_pdp(
 
     matrix = _reshape_matrix(duration_matrix, matrix_size)
     horizon = max_route_duration if max_route_duration > 0 else DEFAULT_MAX_DURATION
-    capacity = vehicle_capacity if vehicle_capacity > 0 else DEFAULT_CAPACITY
 
     manager = pywrapcp.RoutingIndexManager(matrix_size, 1, 0)
     routing = pywrapcp.RoutingModel(manager)
 
-    transit_cb_index = routing.RegisterTransitCallback(
-        lambda i, j: matrix[manager.IndexToNode(i)][manager.IndexToNode(j)]
-    )
+    transit_cb_index = routing.RegisterTransitMatrix(matrix)
     routing.SetArcCostEvaluatorOfAllVehicles(transit_cb_index)
 
     routing.AddDimension(transit_cb_index, 0, horizon, True, "Duration")
@@ -107,27 +110,21 @@ def solve_pdp(
         pickup_node = manager.NodeToIndex(job.pickup_index)
         delivery_node = manager.NodeToIndex(job.delivery_index)
         routing.AddPickupAndDelivery(pickup_node, delivery_node)
-        routing.solver().Add(
-            routing.VehicleVar(pickup_node) == routing.VehicleVar(delivery_node)
-        )
         solver.Add(
             duration_dim.CumulVar(pickup_node) <= duration_dim.CumulVar(delivery_node)
         )
 
     if vehicle_capacity > 0:
-        demand_cb_index = _register_demand_callback(routing, manager, jobs, matrix_size)
+        demand_cb_index = _register_demand_vector(routing, jobs, matrix_size)
         routing.AddDimensionWithVehicleCapacity(
-            demand_cb_index, 0, [capacity], True, "Capacity"
+            demand_cb_index, 0, [vehicle_capacity], True, "Capacity"
         )
 
     params = _build_search_params(time_limit_seconds)
     assignment = routing.SolveWithParameters(params)
 
-    _ROUTING_FAIL_TIMEOUT = 4
-
     if assignment is None:
-        status = routing.status()
-        if status == _ROUTING_FAIL_TIMEOUT:
+        if routing.status() == routing_enums_pb2.RoutingSearchStatus.ROUTING_FAIL_TIMEOUT:
             return SolveResult(status=SolveStatus.TIMEOUT)
         return SolveResult(status=SolveStatus.NO_SOLUTION)
 
@@ -135,23 +132,17 @@ def solve_pdp(
 
 
 def _reshape_matrix(flat: list[int], n: int) -> list[list[int]]:
-    return [flat[i * n : (i + 1) * n] for i in range(n)]
+    # Column 0 zeroed: the route ends at the last stop, not back at the driver's start.
+    return [[0] + flat[i * n + 1 : (i + 1) * n] for i in range(n)]
 
 
-def _register_demand_callback(
-    routing: pywrapcp.RoutingModel,
-    manager: pywrapcp.RoutingIndexManager,
-    jobs: list[Job],
-    matrix_size: int,
-) -> int:
+def _register_demand_vector(routing: pywrapcp.RoutingModel, jobs: list[Job], matrix_size: int) -> int:
     demands = [0] * matrix_size
     for job in jobs:
         demands[job.pickup_index] += job.demand
         demands[job.delivery_index] -= job.demand
 
-    return routing.RegisterUnaryTransitCallback(
-        lambda i: demands[manager.IndexToNode(i)]
-    )
+    return routing.RegisterUnaryTransitVector(demands)
 
 
 def _build_search_params(time_limit_seconds: int):

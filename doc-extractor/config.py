@@ -10,6 +10,8 @@ OCR_LANGUAGE: str = os.getenv("OCR_LANGUAGE", "en")
 # every page of a long PDF is also the easy way to exhaust the box.
 MAX_PAGES: int = int(os.getenv("MAX_PAGES", "5"))
 MAX_DOCUMENT_BYTES: int = int(os.getenv("MAX_DOCUMENT_BYTES", str(10 * 1024 * 1024)))
+# A small compressed file can still decode to gigabytes; this caps one page.
+MAX_PAGE_PIXELS: int = int(os.getenv("MAX_PAGE_PIXELS", str(50_000_000)))
 
 # 200 DPI equivalent. Below this the small print on a CAC certificate stops
 # resolving; above it the read gets slower without reading any better.

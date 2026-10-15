@@ -43,6 +43,22 @@ class TestLabelledReads:
         for line in ["RC Number: RC-1234567", "RC Number: rc 1234567", "RC Number: RC1234567"]:
             assert field(extract_fields([line]), "rc_number").value == "RC1234567"
 
+    def test_keeps_a_business_name_prefix(self):
+        fields = extract_fields(["Business Name: ARNE STORES", "BN 3456789"])
+
+        assert field(fields, "rc_number").value == "BN3456789"
+
+    def test_does_not_read_a_label_inside_a_word(self):
+        fields = extract_fields(["Company Name: ACME CONSULTING LTD", "08031234567"])
+
+        assert field(fields, "tax_identification_number").value is None
+        assert field(fields, "identification_number").value is None
+
+    def test_reads_a_name_containing_a_label_as_a_word_part(self):
+        fields = extract_fields(["Company Name:", "DANGOTE MINING LIMITED"])
+
+        assert field(fields, "organization_name").value == "DANGOTE MINING LIMITED"
+
 
 class TestUnlabelledNumbers:
     def test_does_not_guess_a_tin_from_a_bare_number(self):
@@ -92,6 +108,15 @@ class TestReconciliation:
         second = [ExtractedField("rc_number", None, 0.0)]
 
         assert reconcile(first, second)[0].confidence == 0.0
+
+    def test_zeroes_a_field_only_the_second_pass_found(self):
+        first = [ExtractedField("rc_number", None, 0.0)]
+        second = [ExtractedField("rc_number", "RC1234567", 0.9)]
+
+        reconciled = reconcile(first, second)
+
+        assert reconciled[0].value == "RC1234567"
+        assert reconciled[0].confidence == 0.0
 
     def test_reports_a_field_neither_pass_found(self):
         first = [ExtractedField("address", None, 0.0)]

@@ -28,7 +28,6 @@ def test_multiple_jobs_interleaving():
     # Layout (rough distances):
     # 0=depot, 1=P1, 2=P2, 3=D1, 4=P3, 5=D2, 6=D3
     # Optimal: P1,P2,D1,P3,D2,D3 beats P1,D1,P2,D2,P3,D3
-    INF = 9999
     matrix = [
         [0,   2,   3,  20,   5,  25,  30],
         [2,   0,   1,   4,   8,  20,  25],
@@ -153,3 +152,27 @@ def test_accepts_zero_capacity_and_zero_duration_as_defaults():
     jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
     result = solve_pdp(_flat(matrix), 3, jobs, vehicle_capacity=0, max_route_duration=0)
     assert result.status == SolveStatus.SUCCESS
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [Job(id="j1", pickup_index=0, delivery_index=1)],
+        [Job(id="j1", pickup_index=1, delivery_index=1)],
+        [Job(id="j1", pickup_index=1, delivery_index=2), Job(id="j2", pickup_index=1, delivery_index=3)],
+        [Job(id="j1", pickup_index=1, delivery_index=2)],
+    ],
+    ids=["driver-node", "same-node", "shared-node", "unused-node"],
+)
+def test_rejects_nodes_that_are_not_exactly_one_stop(jobs):
+    with pytest.raises(InvalidSolveRequestError, match="exactly one"):
+        solve_pdp([1] * 16, 4, jobs)
+
+
+def test_does_not_count_a_return_to_the_driver_start():
+    matrix = [[0, 100, 3000], [100, 0, 3000], [3000, 3000, 0]]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    result = solve_pdp(_flat(matrix), 3, jobs, max_route_duration=3500)
+
+    assert result.status == SolveStatus.SUCCESS
+    assert result.total_duration == 3100

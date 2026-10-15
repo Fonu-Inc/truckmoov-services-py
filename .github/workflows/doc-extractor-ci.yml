@@ -1,0 +1,39 @@
+name: Doc Extractor CI
+
+on:
+  pull_request:
+    paths:
+      - "doc-extractor/**"
+      - ".github/workflows/doc-extractor-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "doc-extractor/**"
+      - ".github/workflows/doc-extractor-ci.yml"
+
+concurrency:
+  group: doc-extractor-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: doc-extractor
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      # The tests never load the OCR models, so Paddle is left out.
+      - name: Install dependencies
+        run: pip install pytest pillow pypdfium2 prometheus-client
+
+      - name: Run tests
+        run: pytest tests/ -v

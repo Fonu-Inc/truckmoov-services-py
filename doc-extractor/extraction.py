@@ -25,7 +25,8 @@ FIELDS = (
 # confident nonsense that makes an extraction worse than no extraction.
 _LOOKAHEAD_LINES = 2
 
-_RC_PATTERN = re.compile(r"\b(?:RC|BN|IT)[\s\-/]?(\d{4,10})\b", re.IGNORECASE)
+# RC, BN and IT are separate CAC registers, so the prefix is part of the number.
+_RC_PATTERN = re.compile(r"\b(RC|BN|IT)[\s\-/]?(\d{4,10})\b", re.IGNORECASE)
 _TIN_PATTERN = re.compile(r"\b(\d{8,15}(?:-\d{4})?)\b")
 _NIN_PATTERN = re.compile(r"\b(\d{11})\b")
 _DATE_PATTERN = re.compile(
@@ -39,6 +40,12 @@ _LABELS = {
     "identification_number": ("nin", "national identification", "identification number"),
     "address": ("address", "registered address", "office address", "service address"),
     "issued_on": ("date of issue", "issued on", "issue date", "date issued"),
+}
+
+# Whole words only: "tin" must not match CONSULTING, nor "nin" MINING.
+_LABEL_PATTERNS = {
+    field: re.compile(r"\b(?:" + "|".join(map(re.escape, labels)) + r")\b")
+    for field, labels in _LABELS.items()
 }
 
 
@@ -81,7 +88,8 @@ def reconcile(
         elif entry.value is None and (other is None or other.value is None):
             reconciled.append(ExtractedField(entry.field, None, 0.0))
         else:
-            reconciled.append(ExtractedField(entry.field, entry.value, 0.0))
+            value = entry.value if entry.value is not None else other.value
+            reconciled.append(ExtractedField(entry.field, value, 0.0))
 
     return reconciled
 
@@ -104,8 +112,7 @@ def _near_label(field: str, lines: Sequence[str]) -> str | None:
     reader = _VALUE_READERS[field]
 
     for index, line in enumerate(lines):
-        lowered = line.lower()
-        if not any(label in lowered for label in _LABELS[field]):
+        if not _LABEL_PATTERNS[field].search(line.lower()):
             continue
 
         for candidate in lines[index : index + _LOOKAHEAD_LINES + 1]:
@@ -127,16 +134,13 @@ def _near_label(field: str, lines: Sequence[str]) -> str | None:
 def _labels_another_field(line: str, field: str) -> bool:
     lowered = line.lower()
     return any(
-        label in lowered
-        for other, labels in _LABELS.items()
-        if other != field
-        for label in labels
+        pattern.search(lowered) for other, pattern in _LABEL_PATTERNS.items() if other != field
     )
 
 
 def _read_rc(line: str, is_label_line: bool = False) -> str | None:
     match = _RC_PATTERN.search(line)
-    return f"RC{match.group(1)}" if match else None
+    return f"{match.group(1).upper()}{match.group(2)}" if match else None
 
 
 def _read_tin(line: str, is_label_line: bool = False) -> str | None:
@@ -192,9 +196,7 @@ def _first_match(pattern: re.Pattern[str], lines: Iterable[str]) -> str | None:
 _FALLBACKS: dict[str, Callable[[Sequence[str]], str | None]] = {
     # An RC number carries its own prefix, so it is recognisable without a
     # label. A bare number is not, which is why TIN and NIN have no fallback.
-    "rc_number": lambda lines: (
-        f"RC{value}" if (value := _first_match(_RC_PATTERN, lines)) else None
-    ),
+    "rc_number": lambda lines: next(filter(None, map(_read_rc, lines)), None),
     "issued_on": lambda lines: _first_match(_DATE_PATTERN, lines),
 }
 

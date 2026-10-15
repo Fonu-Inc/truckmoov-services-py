@@ -42,5 +42,6 @@ re-run years later can be compared with this one.
 | `AUTH_OPTIONAL` | false | Explicit opt-out, for local runs only |
 | `MAX_PAGES` | 5 | Pages read per document |
 | `MAX_DOCUMENT_BYTES` | 10485760 | Largest document accepted |
+| `MAX_PAGE_PIXELS` | 50000000 | Largest page, in pixels, after rendering |
 | `PDF_RENDER_SCALE` | 2.8 | ~200 DPI; below this small print stops resolving |
 | `BINARISE_THRESHOLD` | 160 | Exposure the second pass flattens to |

@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -119,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         if not header.lower().startswith(prefix):
             return False
         return hmac.compare_digest(
-            header[len(prefix) :].strip(), config.DOC_EXTRACTOR_AUTH_TOKEN
+            header[len(prefix) :].strip().encode(), config.DOC_EXTRACTOR_AUTH_TOKEN.encode()
         )
 
     def _read_json(self) -> dict:
@@ -135,6 +136,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
         except json.JSONDecodeError as error:
             raise ValueError("The request body is not valid JSON") from error
+        if not isinstance(payload, dict):
+            raise ValueError("The request body must be a JSON object")
 
         for key in ("documentId", "documentType", "mimeType", "contentBase64"):
             if not isinstance(payload.get(key), str) or not payload[key]:
@@ -184,7 +187,8 @@ def main() -> None:
 
     def shutdown(*_args) -> None:
         logger.info("doc_extractor_stopping")
-        server.shutdown()
+        # shutdown() blocks until serve_forever() returns, which runs on this thread.
+        threading.Thread(target=server.shutdown).start()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)

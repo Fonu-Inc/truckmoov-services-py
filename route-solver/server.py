@@ -5,7 +5,7 @@ import signal
 import sys
 import time
 from concurrent import futures
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
@@ -34,7 +34,7 @@ def _setup_logging() -> None:
     class JsonFormatter(logging.Formatter):
         def format(self, record: logging.LogRecord) -> str:
             entry = {
-                "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+                "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
                 "level": record.levelname,
                 "msg": record.getMessage(),
                 "service": "route-solver-service",
@@ -93,7 +93,7 @@ class AuthInterceptor(grpc.ServerInterceptor):
 
         metadata = dict(handler_call_details.invocation_metadata or [])
         presented = metadata.get("authorization", "")
-        if not hmac.compare_digest(presented, f"Bearer {self._token}"):
+        if not hmac.compare_digest(presented.encode(), f"Bearer {self._token}".encode()):
             return self._reject_unary_unary
 
         return continuation(handler_call_details)
@@ -184,12 +184,9 @@ def serve() -> None:
     start_http_server(config.METRICS_PORT)
     log.info("metrics endpoint started: port=%d", config.METRICS_PORT)
 
-    stop_event = [False]
-
     def _shutdown(signum, frame):
         log.info("shutting down: signal=%d", signum)
         server.stop(grace=5)
-        stop_event[0] = True
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
