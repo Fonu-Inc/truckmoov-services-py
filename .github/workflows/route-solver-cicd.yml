@@ -5,16 +5,21 @@ on:
     paths:
       - "route-solver/**"
       - ".github/workflows/route-solver-cicd.yml"
+      - ".trivyignore"
   push:
     branches:
       - main
     paths:
       - "route-solver/**"
       - ".github/workflows/route-solver-cicd.yml"
+      - ".trivyignore"
   workflow_dispatch:
+  # Weekly re-scan catches CVEs published after the last merge.
+  schedule:
+    - cron: "0 6 * * 1"
 
 concurrency:
-  group: route-solver-cicd-${{ github.ref }}
+  group: route-solver-cicd-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -65,12 +70,13 @@ jobs:
           pip install pip-audit
           pip-audit --strict --requirement requirements.lock
 
-      - name: Trivy fs scan (CRITICAL blocking)
+      - name: Trivy dependency scan (HIGH/CRITICAL, blocking)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: route-solver
-          severity: CRITICAL
+          scanners: vuln
+          severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
 
@@ -81,16 +87,6 @@ jobs:
           scan-ref: route-solver
           severity: CRITICAL
           exit-code: "1"
-
-      - name: Trivy fs+config scan (HIGH non-blocking)
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: route-solver
-          severity: HIGH
-          ignore-unfixed: true
-          exit-code: "0"
 
       - name: Generate SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
@@ -103,7 +99,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [validate, security]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'schedule'
     permissions:
       contents: read
       packages: write
@@ -125,6 +121,20 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/fonu-inc/truckmoov-route-solver:sha-${{ github.sha }}
+
+      # Blocks update-gitops, so an image with a known HIGH/CRITICAL CVE is never deployed.
+      # Scans the amd64 image; arm64 shares the same base and lockfile.
+      - name: Trivy image scan (HIGH/CRITICAL, blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ghcr.io/fonu-inc/truckmoov-route-solver:sha-${{ github.sha }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
 
   update-gitops:
     runs-on: ubuntu-latest

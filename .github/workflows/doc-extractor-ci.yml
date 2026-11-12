@@ -5,15 +5,20 @@ on:
     paths:
       - "doc-extractor/**"
       - ".github/workflows/doc-extractor-ci.yml"
+      - ".trivyignore"
   push:
     branches:
       - main
     paths:
       - "doc-extractor/**"
       - ".github/workflows/doc-extractor-ci.yml"
+      - ".trivyignore"
+  # Weekly re-scan catches CVEs published after the last merge.
+  schedule:
+    - cron: "0 6 * * 1"
 
 concurrency:
-  group: doc-extractor-ci-${{ github.ref }}
+  group: doc-extractor-ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -37,3 +42,21 @@ jobs:
 
       - name: Run tests
         run: pytest tests/ -v
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Only == pins in requirements.txt are matched; ranges (>=) are not scanned.
+      - name: Trivy dependency scan (HIGH/CRITICAL, blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: doc-extractor
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
