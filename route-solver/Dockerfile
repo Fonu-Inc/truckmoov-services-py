@@ -5,7 +5,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends curl && \
     rm -rf /var/lib/apt/lists/*
 
-ARG GRPC_HEALTH_PROBE_VERSION=v0.4.28
+ARG GRPC_HEALTH_PROBE_VERSION=v0.4.61
 ARG TARGETARCH
 RUN curl -fsSL \
     https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/grpc_health_probe-linux-${TARGETARCH} \
