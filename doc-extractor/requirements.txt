@@ -5,4 +5,4 @@ setuptools
 pillow>=10.0.0
 pypdfium2>=4.30.0
 numpy>=1.26.0
-prometheus-client>=0.20.0
+prometheus-client>=0.26.0
