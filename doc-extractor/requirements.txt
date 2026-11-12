@@ -1,5 +1,5 @@
 # 3.x changed the PaddleOCR API; paddle imports setuptools at runtime.
-paddleocr==2.10.0
+paddleocr==3.7.0
 paddlepaddle==3.0.0
 setuptools
 pillow>=10.0.0
