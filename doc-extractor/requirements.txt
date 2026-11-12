@@ -4,5 +4,5 @@ paddlepaddle==3.0.0
 setuptools
 pillow>=10.0.0
 pypdfium2>=4.30.0
-numpy>=1.26.0
+numpy>=2.5.4
 prometheus-client>=0.20.0
