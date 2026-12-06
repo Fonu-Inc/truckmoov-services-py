@@ -1,0 +1,15 @@
+# Build context only: the Dockerfile copies specific files, but excluding these
+# keeps the context small and stops a local venv or a 234-document corpus from
+# being shipped to the daemon on every build.
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+tests/
+eval/
+deploy/
+.git/
+Dockerfile
+.dockerignore
+README.md

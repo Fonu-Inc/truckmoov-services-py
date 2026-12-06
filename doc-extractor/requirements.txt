@@ -1,8 +1,10 @@
+# Pinned to what the measurement was run against. A floating numpy or pillow is
+# how a rebuild of the same commit starts producing different OCR output.
 # 3.x changed the PaddleOCR API; paddle imports setuptools at runtime.
 paddleocr==2.10.0
 paddlepaddle==3.0.0
-setuptools
-pillow>=10.0.0
-pypdfium2>=4.30.0
-numpy>=1.26.0
-prometheus-client>=0.20.0
+setuptools==84.2.1
+pillow==13.0.0
+pypdfium2==5.15.2
+numpy==2.5.5
+prometheus-client==0.26.0
