@@ -8,5 +8,5 @@ pypdfium2==5.15.2
 numpy==2.5.5
 prometheus-client==0.26.0
 # JWT verification and its RS256 backend; both ship manylinux wheels.
-PyJWT==2.10.1
-cryptography==46.0.3
+PyJWT==2.15.1
+cryptography==51.0.1
