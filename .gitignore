@@ -7,3 +7,8 @@ __pycache__/
 dist/
 build/
 
+# Synthetic documents and raw responses from the doc-extractor measurement.
+# Every build directory, including the held-out one, is generated.
+doc-extractor/eval/build/
+doc-extractor/eval/build-*/
+

@@ -1,0 +1,26 @@
+{
+  "_readme": [
+    "Optional overrides for eval/generate_documents.py --sandbox-numbers.",
+    "Anything listed here is printed on the synthetic documents and used as their expected",
+    "value, so a run can carry a provider's test numbers while every name, address and date",
+    "stays invented locally. Only field values belong in this file: no API keys, tokens or",
+    "other credentials.",
+    "types.<documentType> applies to every identity of that type; identities.<id> wins over it.",
+    "Fields: organization_name, rc_number, tax_identification_number, identification_number,",
+    "address, issued_on. A null value removes the field from the document."
+  ],
+  "types": {
+    "nin_slip": {
+      "identification_number": "00000000000"
+    },
+    "drivers_licence": {
+      "identification_number": "SAN00000000"
+    }
+  },
+  "identities": {
+    "nin_01": {
+      "address": "PLOT 1 SANDBOX CLOSE, WUSE II, ABUJA",
+      "issued_on": "01/01/2024"
+    }
+  }
+}
