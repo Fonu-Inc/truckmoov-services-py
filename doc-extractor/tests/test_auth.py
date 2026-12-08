@@ -259,6 +259,46 @@ class TestAlgorithmAndClaims:
             cluster_verifier().verify(cluster_token(not_before_in=120))
         assert failure.value.status == 401
 
+    def test_refuses_an_hs256_token_signed_with_the_published_modulus(self):
+        # The classic algorithm-confusion token: HMAC keyed with the RSA modulus.
+        header = b64encode(json.dumps({"alg": "HS256", "kid": "k1"}).encode())
+        payload = b64encode(
+            json.dumps(
+                {
+                    "iss": ISSUER,
+                    "sub": f"system:serviceaccount:truckmoov:{CALLER}",
+                    "aud": [AUDIENCE],
+                    "exp": int(time.time()) + 3600,
+                }
+            ).encode()
+        )
+        signature = hmac.new(
+            b64decode(RSA_N), f"{header}.{payload}".encode(), hashlib.sha256
+        ).digest()
+
+        with pytest.raises(AuthFailure) as failure:
+            cluster_verifier().verify(f"{header}.{payload}.{b64encode(signature)}")
+        assert failure.value.status == 401
+
+    def test_accepts_a_token_inside_the_clock_skew_leeway(self, monkeypatch):
+        monkeypatch.setattr("config.TOKEN_LEEWAY_SECONDS", 30.0)
+
+        assert cluster_verifier().verify(cluster_token(expires_in=-5)) == CALLER
+
+    def test_refuses_a_token_past_the_clock_skew_leeway(self, monkeypatch):
+        monkeypatch.setattr("config.TOKEN_LEEWAY_SECONDS", 30.0)
+
+        with pytest.raises(AuthFailure) as failure:
+            cluster_verifier().verify(cluster_token(expires_in=-600))
+        assert failure.value.status == 401
+
+    def test_the_leeway_is_configurable(self, monkeypatch):
+        monkeypatch.setattr("config.TOKEN_LEEWAY_SECONDS", 0.0)
+
+        with pytest.raises(AuthFailure) as failure:
+            cluster_verifier().verify(cluster_token(expires_in=-5))
+        assert failure.value.status == 401
+
     def test_refuses_a_token_with_a_foreign_issuer(self):
         # Signed with a key the cluster publishes, but claiming another issuer.
         # The issuer comes from the same discovery document as the keys.

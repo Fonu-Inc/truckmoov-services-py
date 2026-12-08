@@ -39,6 +39,11 @@ OCR_MAX_QUEUE: int = int(os.getenv("OCR_MAX_QUEUE", "16"))
 # Longest a startup model load may take before the worker is called unhealthy.
 OCR_WARMUP_TIMEOUT_SECONDS: float = float(os.getenv("OCR_WARMUP_TIMEOUT_SECONDS", "300"))
 
+# Unreadable documents in a row before the engine, not the document, is broken.
+MAX_CONSECUTIVE_ENGINE_FAILURES: int = int(
+    os.getenv("MAX_CONSECUTIVE_ENGINE_FAILURES", "5")
+)
+
 # Requests admitted at once, counted before the body is read. A maximum-size
 # body is about 14 MB once base64-encoded, so this also bounds memory waiting
 # on the queue. Past it a request is answered 503 before its body is read.
@@ -60,6 +65,9 @@ ALLOWED_CALLER: str = "auth"
 # Signs tokens for local development only. Ignored, and its tokens refused,
 # whenever KUBERNETES_SERVICE_HOST is set.
 SERVICE_AUTH_DEV_SECRET: str = os.getenv("SERVICE_AUTH_DEV_SECRET", "")
+
+# Clock skew tolerated on exp and nbf; small, because the kubelet rotates tokens.
+TOKEN_LEEWAY_SECONDS: float = float(os.getenv("TOKEN_LEEWAY_SECONDS", "30"))
 
 # Smallest and largest client-supplied string accepted in the JSON envelope.
 # documentId and documentType are free strings the caller controls; without a

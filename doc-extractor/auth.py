@@ -1,22 +1,12 @@
 """Verifies the Kubernetes service-account token a calling service presents.
 
-In the cluster every service call carries a projected service-account token:
-a short-lived JWT signed by the cluster and addressed to the service being
-called. The token names the calling service in its subject, and the audience
-binds it to this one, so a token taken from a call to another service cannot be
-replayed here. This service accepts exactly one caller: ``auth``.
-
-Outside the cluster the only fallback is a token signed with
-``SERVICE_AUTH_DEV_SECRET``. That secret is ignored, and its tokens are
-refused, whenever ``KUBERNETES_SERVICE_HOST`` is set, so a leaked development
-secret cannot be used to impersonate a service in the cluster.
+The signature check is PyJWT's; the claim checks below are this service's,
+because a wrong audience or caller is 403 while an unverifiable token is 401.
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import json
 import os
 import ssl
@@ -24,6 +14,11 @@ import threading
 import time
 import urllib.request
 from collections.abc import Callable
+
+import jwt
+from jwt.algorithms import HMACAlgorithm, RSAAlgorithm
+
+import config
 
 TOKEN_HEADER = "x-service-token"
 
@@ -33,25 +28,22 @@ SERVICE_ACCOUNT_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 CLUSTER_API = "https://kubernetes.default.svc"
 
 # A kid we have never seen means the cluster has rotated a key. Refetch after
-# this long, not after a full cache period: a rotation must not refuse callers
-# for a minute. The same window keeps a failed fetch from hammering the API
-# server.
+# this long, not after a full cache period, so a rotation does not refuse
+# callers for a minute.
 KEY_RETRY_SECONDS = 5.0
 # A cached key is used for this long before it is looked up again, so a key
 # withdrawn from the cluster's published set stops being accepted.
 KEY_MAX_AGE_SECONDS = 600.0
 
-# PKCS#1 v1.5 DigestInfo prefix for SHA-256.
-_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+ALGORITHM = "RS256"
+
+_HMAC = HMACAlgorithm(HMACAlgorithm.SHA256)
+# The dev token is two segments; this header only lets PyJWT parse the payload.
+_DEV_HEADER = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode()
 
 
 class AuthFailure(Exception):
-    """A request that must not reach extraction.
-
-    ``status`` is the HTTP status to answer with: 401 when the caller did not
-    present a usable token, 403 when a valid token is addressed elsewhere or
-    speaks for another service.
-    """
+    """A request that must not reach extraction: 401, or 403 for a wrong audience."""
 
     def __init__(self, status: int, message: str):
         super().__init__(message)
@@ -64,13 +56,7 @@ Clock = Callable[[], float]
 
 
 def presented_token(headers) -> str | None:
-    """The caller's token, from either header a Kubernetes client may use.
-
-    A projected service-account token is normally sent as
-    ``Authorization: Bearer``, which is what the caller already sends. The
-    custom header stays accepted so a caller cannot be broken by the header
-    name alone.
-    """
+    """The caller's token, from either header a Kubernetes client may use."""
     authorization = headers.get("authorization")
     if authorization:
         scheme, _, value = authorization.partition(" ")
@@ -112,7 +98,7 @@ class ServiceTokenVerifier:
         else:
             self._key_source = None
 
-        self._keys: dict[str, dict] = {}
+        self._keys: dict[str, object] = {}
         self._issuer = ""
         self._last_attempt = 0.0
         self._last_success = 0.0
@@ -124,16 +110,22 @@ class ServiceTokenVerifier:
         parts = (token or "").strip().split(".")
 
         if len(parts) == 3 and self._key_source is not None:
-            return self._caller(self._verify_cluster(parts), require_namespace=True)
+            return self._caller(self._verify_cluster(".".join(parts)), require_namespace=True)
 
         if len(parts) == 2 and self._dev_secret:
             return self._caller(self._verify_dev(parts), require_namespace=False)
 
         raise AuthFailure(401, "Unauthorised")
 
-    def _verify_cluster(self, parts: list[str]) -> dict:
-        header = _json_segment(parts[0])
-        if not isinstance(header, dict) or header.get("alg") != "RS256":
+    def _verify_cluster(self, token: str) -> dict:
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.PyJWTError as error:
+            raise AuthFailure(401, "Unauthorised") from error
+
+        # Pinned before any key lookup: `alg: none` and every other algorithm
+        # never reach a verification call.
+        if header.get("alg") != ALGORITHM:
             raise AuthFailure(401, "Unauthorised")
         kid = header.get("kid")
         if not isinstance(kid, str) or not kid:
@@ -144,39 +136,56 @@ class ServiceTokenVerifier:
             raise AuthFailure(401, "Unauthorised")
 
         try:
-            signature = _b64url_decode(parts[2])
-        except ValueError as error:
+            payload = jwt.decode(
+                token,
+                key,
+                algorithms=[ALGORITHM],
+                issuer=issuer,
+                leeway=config.TOKEN_LEEWAY_SECONDS,
+                options={"verify_aud": False, "verify_exp": False, "verify_nbf": False},
+            )
+        except jwt.PyJWTError as error:
             raise AuthFailure(401, "Unauthorised") from error
 
-        if not _verify_rs256(f"{parts[0]}.{parts[1]}".encode(), signature, key):
-            raise AuthFailure(401, "Unauthorised")
-
-        payload = _json_segment(parts[1])
-        if not isinstance(payload, dict) or payload.get("iss") != issuer:
+        if not isinstance(payload, dict):
             raise AuthFailure(401, "Unauthorised")
         return payload
 
     def _verify_dev(self, parts: list[str]) -> dict:
-        expected = _b64url_encode(
-            hmac.new(self._dev_secret, parts[0].encode(), hashlib.sha256).digest()
-        )
-        if not hmac.compare_digest(parts[1], expected):
+        try:
+            signature = _b64url_decode(parts[1])
+        except ValueError as error:
+            raise AuthFailure(401, "Unauthorised") from error
+
+        # The development token signs the payload segment alone. PyJWT does the
+        # constant-time comparison; the header is never trusted.
+        if not _HMAC.verify(parts[0].encode(), self._dev_secret, signature):
             raise AuthFailure(401, "Unauthorised")
 
-        payload = _json_segment(parts[0])
+        try:
+            payload = jwt.decode(
+                f"{_DEV_HEADER}.{parts[0]}.{parts[1]}",
+                options={"verify_signature": False},
+            )
+        except jwt.PyJWTError as error:
+            raise AuthFailure(401, "Unauthorised") from error
+
         if not isinstance(payload, dict) or payload.get("iss") != DEV_ISSUER:
             raise AuthFailure(401, "Unauthorised")
         return payload
 
     def _caller(self, payload: dict, require_namespace: bool) -> str:
         now = int(time.time())
+        leeway = config.TOKEN_LEEWAY_SECONDS
 
         expiry = payload.get("exp")
-        if not isinstance(expiry, (int, float)) or isinstance(expiry, bool) or expiry <= now:
+        if not isinstance(expiry, (int, float)) or isinstance(expiry, bool):
+            raise AuthFailure(401, "Unauthorised")
+        if expiry + leeway <= now:
             raise AuthFailure(401, "Unauthorised")
 
         not_before = payload.get("nbf", 0)
-        if isinstance(not_before, (int, float)) and not_before > now:
+        if isinstance(not_before, (int, float)) and not_before > now + leeway:
             raise AuthFailure(401, "Unauthorised")
 
         audience = payload.get("aud")
@@ -200,7 +209,7 @@ class ServiceTokenVerifier:
 
         return name
 
-    def _key_for(self, kid: str) -> tuple[dict | None, str]:
+    def _key_for(self, kid: str) -> tuple[object | None, str]:
         with self._lock:
             now = self._clock()
             cached = self._keys.get(kid)
@@ -208,10 +217,9 @@ class ServiceTokenVerifier:
                 return cached, self._issuer
 
             # Unknown kid, stale key, or no key at all: refetch, but no more
-            # often than the retry window so a burst of callers with a bad kid
-            # cannot become a burst of requests to the API server. A key that
-            # cannot be confirmed is not used, so this refuses rather than
-            # trusting something stale.
+            # often than the retry window, so a burst of bad tokens cannot
+            # become a burst of requests to the API server. A key that cannot be
+            # confirmed is not used.
             if now - self._last_attempt < KEY_RETRY_SECONDS:
                 return None, ""
 
@@ -224,62 +232,19 @@ class ServiceTokenVerifier:
 
             self._issuer = issuer
             self._last_success = now
-            self._keys = {
-                key["kid"]: key
-                for key in keys
-                if isinstance(key, dict) and key.get("kty") == "RSA" and key.get("kid")
-            }
+            self._keys = {}
+            for jwk in keys:
+                if not isinstance(jwk, dict) or jwk.get("kty") != "RSA" or not jwk.get("kid"):
+                    continue
+                try:
+                    self._keys[jwk["kid"]] = RSAAlgorithm.from_jwk(jwk)
+                except jwt.PyJWTError:
+                    continue
             return self._keys.get(kid), self._issuer
-
-
-def _verify_rs256(signing_input: bytes, signature: bytes, key: dict) -> bool:
-    try:
-        modulus = int.from_bytes(_b64url_decode(str(key["n"])), "big")
-        exponent = int.from_bytes(_b64url_decode(str(key["e"])), "big")
-    except (KeyError, ValueError):
-        return False
-
-    if modulus <= 0 or exponent <= 0:
-        return False
-
-    width = (modulus.bit_length() + 7) // 8
-    digest = hashlib.sha256(signing_input).digest()
-    padding = width - 3 - len(_SHA256_DIGEST_INFO) - len(digest)
-    if padding < 8:
-        return False
-
-    expected = (
-        b"\x00\x01"
-        + b"\xff" * padding
-        + b"\x00"
-        + _SHA256_DIGEST_INFO
-        + digest
-    )
-
-    value = int.from_bytes(signature, "big")
-    if value >= modulus:
-        return False
-
-    try:
-        actual = pow(value, exponent, modulus).to_bytes(width, "big")
-    except (ValueError, OverflowError):
-        return False
-    return hmac.compare_digest(actual, expected)
-
-
-def _json_segment(segment: str):
-    try:
-        return json.loads(_b64url_decode(segment))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
 
 
 def _b64url_decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-def _b64url_encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
 
 def _in_cluster() -> bool:
