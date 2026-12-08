@@ -22,8 +22,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import auth
 import config
+import metrics
+import ocr
 import server
-from ocr import OcrLine, OcrPass, OcrUnavailableError
+from ocr import DocumentUnreadableError, OcrLine, OcrPass, OcrUnavailableError
 
 DEV_SECRET = "test-dev-secret"
 
@@ -52,11 +54,13 @@ def url(monkeypatch):
         ),
     )
     monkeypatch.setattr(server, "ADMISSION", server.Admission(config.MAX_CONCURRENT_REQUESTS))
+    ocr._SHUTDOWN.clear()
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_port}/extract"
     httpd.shutdown()
     httpd.server_close()
+    ocr._SHUTDOWN.clear()
 
 
 def document(content, mime_type="image/png"):
@@ -296,6 +300,53 @@ def test_rejects_an_oversized_identifier(url):
     body["documentId"] = "d" * (config.MAX_FIELD_LENGTH + 1)
 
     assert post(url, body)[0] == 400
+
+
+def test_answers_422_for_a_document_the_engine_could_not_read(url, monkeypatch):
+    def unreadable(_content, _mime_type):
+        raise DocumentUnreadableError("The document could not be read")
+
+    monkeypatch.setattr(server, "read_document", unreadable)
+    response = post_response(url, document(b"x"))
+    try:
+        assert response.status == 422
+        assert json.loads(response.read()) == {"error": "document_unreadable"}
+    finally:
+        response.close()
+
+
+def test_an_unexpected_failure_is_answered_422_without_its_message(url, monkeypatch, caplog):
+    def buggy(_content, _mime_type):
+        raise RuntimeError("a document-derived string")
+
+    monkeypatch.setattr(server, "read_document", buggy)
+    response = post_response(url, document(b"x"))
+    try:
+        assert response.status == 422
+        body = response.read().decode()
+        assert json.loads(body) == {"error": "document_unreadable"}
+        assert "document-derived" not in body
+    finally:
+        response.close()
+
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "document_unreadable" in logged
+    assert "document-derived" not in logged
+
+
+def test_refuses_new_work_while_shutting_down(url):
+    ocr.begin_shutdown()
+
+    response = post_response(url, document(b"x"))
+    try:
+        assert response.status == 503
+        assert response.headers["retry-after"] == "30"
+    finally:
+        response.close()
+
+
+def test_the_outcome_metric_is_not_labelled_by_document_type():
+    assert metrics.EXTRACTION_TOTAL._labelnames == ("result",)
 
 
 def test_reports_an_unavailable_worker_as_503_with_retry_after(url, monkeypatch):

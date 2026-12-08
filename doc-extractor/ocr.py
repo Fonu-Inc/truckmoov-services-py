@@ -1,24 +1,8 @@
-"""PaddleOCR, rendered documents, and the two passes the reconciler needs.
+"""PaddleOCR on one worker thread, with the two passes the reconciler needs.
 
-PaddleOCR is deterministic for a given image, so running it twice over the same
-bytes proves nothing. The second pass is over a differently preprocessed
-rendering of the same page, which is what makes a disagreement mean the read
-was marginal rather than that the engine is random.
-
-The Paddle predictor has one owning thread. It raises "could not execute a
-primitive" when it is used from another one, and after the owning thread dies
-no later thread can use it at all. Every OCR call therefore runs on a single
-dedicated worker thread; request threads hand work to it through a bounded
-queue and wait for the result. One predictor, a predictable memory footprint,
-and no thread affinity left for a caller to trip over.
-
-The predictor is only ever dropped on that thread, after a call has returned.
-Replacing it while a call is still running in the background frees C++ objects
-the kernel is using, which segfaults the whole process.
-
-Rendering happens on the worker too, one page at a time, so a queued request
-holds only the uploaded bytes (10 MiB at most) instead of every page of a PDF
-decoded at once.
+One thread owns the predictor, the PDF renderer and the image decoder, because
+none of them is safe to enter from two threads at once. Request threads only
+hand work to it through a bounded queue.
 """
 
 from __future__ import annotations
@@ -48,13 +32,24 @@ T = TypeVar("T")
 
 SUPPORTED_MIME_TYPES = ("image/png", "image/jpeg", "application/pdf")
 
+# Magic bytes, and how far into the file a PDF signature may start.
+_SIGNATURES = {
+    "application/pdf": (b"%PDF-", 1024),
+    "image/png": (b"\x89PNG\r\n\x1a\n", 0),
+    "image/jpeg": (b"\xff\xd8\xff", 0),
+}
+
 
 class UnsupportedDocumentError(Exception):
-    """The upload is not something this service can render into pages."""
+    """Bad input: the upload cannot be read at all. Answered 400, never retried."""
+
+
+class DocumentUnreadableError(Exception):
+    """The engine failed twice on this document. Answered 422, never retried."""
 
 
 class OcrEngineError(RuntimeError):
-    """The predictor failed; it has been rebuilt for the next request."""
+    """The predictor raised; a fresh one is built for the next document."""
 
 
 class OcrBusyError(RuntimeError):
@@ -62,17 +57,12 @@ class OcrBusyError(RuntimeError):
 
 
 class OcrUnavailableError(RuntimeError):
-    """The worker stopped or did not answer in time."""
+    """The worker is stopped, still loading, failing or shutting down."""
 
 
 @dataclass(frozen=True)
 class OcrLine:
-    """One line the engine found: its text, where it sits, and how sure it was.
-
-    The box matters: OCR line order follows the detector's own ordering, not
-    the document's rows. Keeping the geometry lets extraction pair a label with
-    the value beside it instead of assuming the next line is the next value.
-    """
+    """One line the engine found: its text, its box and its confidence."""
 
     text: str
     box: tuple[float, float, float, float] | None = None
@@ -81,35 +71,35 @@ class OcrLine:
 
 @dataclass(frozen=True)
 class OcrPass:
-    """One reading of a document, as text lines in reading order."""
+    """One reading of a document: lines in detector order, mean confidence."""
 
     lines: list[OcrLine]
     mean_confidence: float
 
 
+_SHUTDOWN = threading.Event()
+
+
+def begin_shutdown() -> None:
+    """Refuses new work; requests already queued keep their slot."""
+    _SHUTDOWN.set()
+
+
 def _paddle_options() -> dict:
-    """The predictor settings, kept separate so a test can check them."""
     return {
         "use_angle_cls": True,
         "lang": config.OCR_LANGUAGE,
         "show_log": False,
-        # PaddleOCR defaults this to 10 threads per model, which on a 2-CPU
-        # container is five times the allowance and makes three predictors
-        # fight over the same cores. This keyword is the only knob Paddle 3
-        # honours; paddle.set_num_threads does not exist there.
+        # Paddle defaults to 10 threads per model, five times a 2-CPU allowance;
+        # paddle.set_num_threads does not exist in Paddle 3.
         "cpu_threads": config.CPU_THREADS,
     }
 
 
 @lru_cache(maxsize=1)
 def _reader():
-    # Imported lazily and cached: loading the models costs seconds and hundreds
-    # of megabytes, so it happens once per process and never at import time,
-    # which would make the unit tests need the models.
-    #
-    # The thread count is the container's CPU allowance, not the node's. Paddle
-    # reads OMP_NUM_THREADS when it is imported, so it is set first: that covers
-    # the maths kernels, cpu_threads covers the inference config.
+    # Loading costs seconds and hundreds of megabytes, so it happens once per
+    # process and never at import time, which keeps the unit tests model-free.
     os.environ.setdefault("OMP_NUM_THREADS", str(config.CPU_THREADS))
 
     from paddleocr import PaddleOCR
@@ -128,29 +118,14 @@ def engine_version() -> str:
 
 
 def _reset_reader() -> None:
-    """Drops the predictor so the next call builds a fresh one on the worker.
-
-    A predictor that raised is not trusted again: rebuilding costs a second or
-    two, while reusing one that has already failed costs every later request.
-    """
+    """Drops the predictor so the next call builds a fresh one on the worker."""
     cache_clear = getattr(_reader, "cache_clear", None)
     if cache_clear is not None:
         cache_clear()
 
 
 class _OcrWorker:
-    """One thread that owns the predictor, and a bounded queue of work for it.
-
-    Replaces the old lock. The lock made callers take turns but did not keep
-    the predictor on one thread; the queue does both.
-
-    A job whose caller gave up before it started is cancelled and skipped, so a
-    disconnected client does not still consume the worker. A job that is
-    already running when its caller gives up is left to finish: it is inside the
-    predictor, and destroying a predictor mid-call crashes the process. The
-    caller gets the deadline, /health says the worker is unhealthy, and the
-    worker marks itself ready when the call does return.
-    """
+    """One thread that owns the predictor and a bounded queue of work for it."""
 
     def __init__(self, max_queue: int | None = None) -> None:
         self._max_queue = config.OCR_MAX_QUEUE if max_queue is None else max_queue
@@ -162,13 +137,19 @@ class _OcrWorker:
         self._detail = "not started"
         self._restarts = 0
         self._started = False
+        self._engine_failures = 0
+        self._broken = False
 
     def run(self, job: Callable[[], T], timeout: float) -> T:
         future: Future[T] = Future()
         with self._lock:
+            # Five different documents in a row that the engine cannot read
+            # means the engine, not the documents; only a restart clears it.
+            if self._broken:
+                raise OcrUnavailableError("The OCR engine is failing")
+
             if self._thread is not None and not self._thread.is_alive():
-                # It died between jobs (or during one). Restart it, but fail
-                # this request: the result it was carrying is gone.
+                # Restart it, but fail this request: its result died with it.
                 self._thread = None
                 self._healthy = False
                 self._detail = "worker stopped and was restarted"
@@ -190,13 +171,7 @@ class _OcrWorker:
             if future.cancel():
                 raise OcrBusyError("The OCR worker is saturated") from error
 
-            # It is running and has overrun its deadline. Do not abandon the
-            # thread and do not drop the predictor: the call is still executing
-            # inside it, and freeing it under a running Paddle kernel segfaults
-            # the process (observed, on a low-contrast PDF). Report the deadline
-            # and leave the job to finish; the worker marks itself ready again
-            # when it does. A predictor that never returns leaves /health
-            # unhealthy, which is what the liveness probe is for.
+            # Still inside the predictor, so it must not be dropped here.
             with self._lock:
                 self._healthy = False
                 self._detail = "did not answer in time"
@@ -217,8 +192,6 @@ class _OcrWorker:
                     "restarts": str(self._restarts),
                 }
             if not self._ready:
-                # No model loaded yet: the process is up but cannot read a
-                # document, so it is not ready to be sent one.
                 return {
                     "status": "loading",
                     "detail": "loading the model",
@@ -227,16 +200,14 @@ class _OcrWorker:
             return {"status": "ok", "detail": "ready", "restarts": str(self._restarts)}
 
     def _start_locked(self) -> None:
-        # Each thread gets its own queue. An abandoned thread can then only
-        # finish work nobody is waiting for, never take a job from its
-        # successor.
+        # Each thread gets its own queue, so an abandoned thread can only
+        # finish work nobody is waiting for.
         self._queue = queue.Queue(maxsize=self._max_queue)
         self._thread = threading.Thread(
             target=self._loop, args=(self._queue,), name="ocr-worker", daemon=True
         )
         self._thread.start()
-        # The first start is not a restart: /health on a fresh process has to
-        # say 0, or a rolling deploy looks like a service that keeps crashing.
+        # The first start is not a restart, or a rolling deploy looks broken.
         if self._started:
             self._restarts += 1
         self._started = True
@@ -248,10 +219,10 @@ class _OcrWorker:
                 if not future.set_running_or_notify_cancel():
                     continue
                 value = job()
+            except DocumentUnreadableError as error:
+                self._unreadable()
+                future.set_exception(error)
             except OcrEngineError:
-                # The predictor raised: drop it here, on the owning thread, and
-                # let the next request build a fresh one. Only this request
-                # fails.
                 _reset_reader()
                 with self._lock:
                     self._healthy = False
@@ -261,12 +232,25 @@ class _OcrWorker:
                 future.set_exception(error)
             else:
                 with self._lock:
+                    self._engine_failures = 0
+                    self._broken = False
                     self._ready = True
                     self._healthy = True
                     self._detail = "ready"
                 future.set_result(value)
             finally:
                 work.task_done()
+
+    def _unreadable(self) -> None:
+        """Counts consecutive unreadable documents; trips on a broken engine."""
+        with self._lock:
+            self._engine_failures += 1
+            if self._engine_failures < config.MAX_CONSECUTIVE_ENGINE_FAILURES:
+                return
+            self._broken = True
+            self._healthy = False
+            self._detail = "engine failing"
+        _reset_reader()
 
 
 _WORKER = _OcrWorker()
@@ -288,32 +272,47 @@ def warmup() -> None:
 
 
 def read_document(content: bytes, mime_type: str) -> tuple[OcrPass, OcrPass]:
-    """Reads the document twice, the second time over a harsher rendering.
-
-    Rendering and every engine call happen on the worker. The two passes are
-    submitted as one job so a document is not interleaved with another between
-    its passes.
-    """
+    """Reads the document twice, both times on the worker."""
     if mime_type not in SUPPORTED_MIME_TYPES:
         raise UnsupportedDocumentError(f"Cannot read a {mime_type} document")
+    if _SHUTDOWN.is_set():
+        raise OcrUnavailableError("The service is shutting down")
 
-    # Cheap checks on the calling thread: a document that is the wrong shape
-    # never takes a worker slot.
+    # Pure-Python checks only: a wrong envelope never takes a worker slot.
     _check_mime_type(content, mime_type)
 
     return _WORKER.run(
-        lambda: _read_document(content, mime_type),
+        lambda: _read_with_retry(content, mime_type),
         timeout=config.OCR_WORKER_TIMEOUT_SECONDS,
     )
 
 
+def _read_with_retry(content: bytes, mime_type: str) -> tuple[OcrPass, OcrPass]:
+    """One read; on an engine failure a fresh predictor and one retry."""
+    try:
+        return _read_document(content, mime_type)
+    except UnsupportedDocumentError:
+        raise
+    except Exception as first:  # noqa: BLE001 - the retry decides the class
+        logger.warning(f"ocr_engine_retry:{type(first).__name__}")
+        _reset_reader()
+        try:
+            return _read_document(content, mime_type)
+        except UnsupportedDocumentError:
+            raise
+        except Exception as second:
+            logger.warning(f"ocr_engine_failed:{type(second).__name__}")
+            raise DocumentUnreadableError("The document could not be read") from second
+
+
 def _read_document(content: bytes, mime_type: str) -> tuple[OcrPass, OcrPass]:
+    _validate_document(content, mime_type)
+
     first = _read_pages(_iter_pages(content, mime_type), mode=None)
     second = _read_pages(_iter_pages(content, mime_type), mode="adaptive")
 
-    # A binarised pass that finds nothing while the first pass read the page is
-    # not a disagreement, it is a broken rendering. Re-render it with a
-    # contrast stretch and a mild sharpen before scoring anything.
+    # A binarised pass that found nothing while the first read the page is a
+    # broken rendering, not a disagreement.
     if first.lines and not second.lines:
         second = _read_pages(_iter_pages(content, mime_type), mode="enhance")
 
@@ -326,11 +325,7 @@ def _read_pages(pages: Iterable[Image], mode: str | None) -> OcrPass:
     for page in pages:
         lines.extend(_read_page(page, mode))
 
-    mean = (
-        sum(line.confidence for line in lines) / len(lines)
-        if lines
-        else 0.0
-    )
+    mean = sum(line.confidence for line in lines) / len(lines) if lines else 0.0
     return OcrPass(lines=lines, mean_confidence=mean)
 
 
@@ -338,11 +333,8 @@ def _read_page(page: Image, mode: str | None) -> list[OcrLine]:
     prepared = _prepare(page, mode)
     lines = _ocr_image(prepared)
 
-    # A page the detector only found a few lines on is the one where a single
-    # long line, alone in a white field, is most likely to have been dropped.
-    # Read it again in horizontal bands: each band is a shorter image, so the
-    # detector's fixed input size leaves it at a higher effective resolution.
-    # The reading that found more text wins.
+    # A page with few lines is where one long isolated line is most likely to
+    # have been dropped; read it again in bands, at a higher effective scale.
     if len(lines) < config.OCR_RETRY_MIN_LINES:
         banded = _read_bands(page, mode)
         if len(banded) > len(lines):
@@ -454,19 +446,10 @@ def _prepare(page: Image, mode: str | None) -> Image:
 
 
 def _binarise(page: Image) -> Image:
-    """Flattens the page using its own histogram, not a fixed exposure.
-
-    A fixed threshold renders a faded page blank: the ink and the paper both
-    sit above 160, so the second pass finds nothing and every field disagrees
-    with a first pass that read the page correctly. Otsu picks the split from
-    the page itself, which is the difference between a second opinion and no
-    opinion at all.
-    """
+    """Flattens the page with a threshold taken from its own histogram."""
     grey = page.convert("L")
     threshold = _otsu_threshold(grey)
-    return grey.point(
-        lambda value: 255 if value > threshold else 0, mode="1"
-    ).convert("RGB")
+    return grey.point(lambda value: 255 if value > threshold else 0, mode="1").convert("RGB")
 
 
 def _otsu_threshold(grey: Image) -> int:
@@ -493,9 +476,7 @@ def _otsu_threshold(grey: Image) -> int:
         mean_background = sum_background / weight_background
         mean_foreground = (sum_all - sum_background) / weight_foreground
         variance = (
-            weight_background
-            * weight_foreground
-            * (mean_background - mean_foreground) ** 2
+            weight_background * weight_foreground * (mean_background - mean_foreground) ** 2
         )
         if variance > best_variance:
             best_variance = variance
@@ -514,12 +495,17 @@ def _enhance(page: Image) -> Image:
 
 
 def _check_mime_type(content: bytes, mime_type: str) -> None:
-    """Rejects a document with no pages, or more pages than the limit.
+    """Size and magic bytes: pure Python, so it can run on the request thread."""
+    if len(content) > config.MAX_DOCUMENT_BYTES:
+        raise UnsupportedDocumentError("The document is too large")
 
-    A PDF with more than MAX_PAGES is refused, not truncated: silently reading
-    the first five pages of a six-page document returns a partial extraction
-    that looks complete.
-    """
+    signature, offset = _SIGNATURES[mime_type]
+    if signature not in content[: offset + len(signature)]:
+        raise UnsupportedDocumentError("The document does not match its declared type")
+
+
+def _validate_document(content: bytes, mime_type: str) -> None:
+    """Page count and page size, on the worker: both open the document."""
     if mime_type == "application/pdf":
         pages = _pdf_page_count(content)
         if pages <= 0:
@@ -528,8 +514,7 @@ def _check_mime_type(content: bytes, mime_type: str) -> None:
             raise UnsupportedDocumentError("The document has too many pages")
         return
 
-    image = _open_image(content)
-    image.close()
+    _open_image(content).close()
 
 
 def _iter_pages(content: bytes, mime_type: str) -> Iterator[Image]:

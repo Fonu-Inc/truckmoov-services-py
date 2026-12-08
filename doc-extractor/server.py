@@ -18,9 +18,11 @@ import metrics
 from extraction import extract_fields, reconcile
 from ocr import (
     ENGINE,
+    DocumentUnreadableError,
     OcrBusyError,
     OcrUnavailableError,
     UnsupportedDocumentError,
+    begin_shutdown,
     engine_version,
     read_document,
     warmup,
@@ -151,8 +153,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             result = self._extract(payload)
         except UnsupportedDocumentError as error:
+            # Bad input: 400, and the caller must not retry it.
             metrics.EXTRACTION_TOTAL.labels(result="unsupported").inc()
             self._respond(400, {"message": str(error)})
+            return
+        except DocumentUnreadableError:
+            metrics.EXTRACTION_TOTAL.labels(result="unreadable").inc()
+            logger.warning(f"document_unreadable:documentId={payload['documentId']}")
+            self._respond(422, {"error": "document_unreadable"})
             return
         except OcrBusyError:
             metrics.EXTRACTION_TOTAL.labels(result="overloaded").inc()
@@ -166,15 +174,14 @@ class Handler(BaseHTTPRequestHandler):
                 503, {"message": "Extraction is unavailable"}, retry_after=30
             )
             return
-        except Exception as error:  # noqa: BLE001 - reported, never raised at the caller
-            metrics.EXTRACTION_TOTAL.labels(result="failed").inc()
-            # The exception text can quote a document-derived string; only its
-            # type and the identifier the caller supplied are logged.
+        except Exception as error:  # noqa: BLE001 - the last resort, handled as unreadable
+            # Only the exception's class: its text can quote the document.
+            metrics.EXTRACTION_TOTAL.labels(result="unreadable").inc()
             logger.error(
-                f"extraction_failed:documentId={payload['documentId']}:"
+                f"document_unreadable:documentId={payload['documentId']}:"
                 f"{type(error).__name__}"
             )
-            self._respond(503, {"message": "Extraction failed"}, retry_after=30)
+            self._respond(422, {"error": "document_unreadable"})
             return
         finally:
             metrics.EXTRACTION_DURATION_SECONDS.observe(time.monotonic() - started)
@@ -301,6 +308,8 @@ def main() -> None:
 
     def shutdown(*_args) -> None:
         logger.info("doc_extractor_stopping")
+        # New work is refused from here; what is queued keeps its slot.
+        begin_shutdown()
         # shutdown() blocks until serve_forever() returns, which runs on this thread.
         threading.Thread(target=server.shutdown, daemon=True).start()
 

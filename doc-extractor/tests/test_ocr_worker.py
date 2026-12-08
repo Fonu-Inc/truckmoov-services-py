@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 import types
+from functools import lru_cache
 
 import pytest
 from PIL import Image
@@ -13,12 +14,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import config
 import ocr
 from ocr import (
+    DocumentUnreadableError,
     OcrBusyError,
-    OcrEngineError,
     OcrUnavailableError,
     read_document,
     worker_status,
 )
+
+
+@pytest.fixture(autouse=True)
+def fresh_worker_state():
+    """Each test starts from a worker that has served a document."""
+    worker = ocr._WORKER
+    worker._broken = False
+    worker._engine_failures = 0
+    worker._healthy = True
+    worker._ready = True
+    worker._detail = "ready"
+    ocr._SHUTDOWN.clear()
+    yield
+    ocr._SHUTDOWN.clear()
 
 
 def png(width: int = 400, height: int = 500) -> bytes:
@@ -141,18 +156,90 @@ def test_read_document_works_from_two_threads_then_the_first_again(monkeypatch):
     assert reader.owner != threading.get_ident()
 
 
-def test_a_predictor_failure_fails_only_that_request_and_rebuilds(monkeypatch):
+def test_a_document_the_engine_fails_on_is_retried_once_on_a_fresh_predictor(monkeypatch):
+    builds: list[ThreadBoundReader] = []
+
+    class FailsOnFirstBuild(ThreadBoundReader):
+        def ocr(self, image, cls=True):
+            if not builds[1:]:
+                raise RuntimeError("could not execute a primitive")
+            return super().ocr(image, cls=True)
+
+    @lru_cache(maxsize=1)
+    def factory():
+        reader = FailsOnFirstBuild()
+        builds.append(reader)
+        return reader
+
+    monkeypatch.setattr(ocr, "_reader", factory)
+
+    first, _second = read(png())
+
+    assert len(builds) == 2
+    assert first.lines[0].text == "ADDRESS: 12 MAZI FEDELIS STREET"
+    assert worker_status()["status"] == "ok"
+
+
+def test_a_document_the_engine_fails_on_twice_is_unreadable_but_not_a_broken_worker(monkeypatch):
     reader = FailingReader()
     monkeypatch.setattr(ocr, "_reader", lambda: reader)
 
-    with pytest.raises(OcrEngineError):
+    with pytest.raises(DocumentUnreadableError):
         read(png())
-    assert worker_status()["status"] == "unhealthy"
+
+    # One poison document is a 422, not a worker failure.
+    assert worker_status()["status"] == "ok"
 
     reader.fail = False
     result = read(png())
     assert result[0].lines[0].text == "ADDRESS: 12 MAZI FEDELIS STREET"
+
+
+def test_consecutive_unreadable_documents_mark_the_worker_unhealthy_and_refuse_work(monkeypatch):
+    reader = FailingReader()
+    monkeypatch.setattr(ocr, "_reader", lambda: reader)
+
+    for index in range(config.MAX_CONSECUTIVE_ENGINE_FAILURES):
+        with pytest.raises(DocumentUnreadableError):
+            read_document(png(400 + index, 500), "image/png")
+        if index < config.MAX_CONSECUTIVE_ENGINE_FAILURES - 1:
+            assert worker_status()["status"] == "ok"
+
+    assert worker_status()["status"] == "unhealthy"
+    with pytest.raises(OcrUnavailableError):
+        read(png())
+
+
+def test_one_success_resets_the_consecutive_failure_count(monkeypatch):
+    reader = FailingReader()
+    monkeypatch.setattr(ocr, "_reader", lambda: reader)
+
+    for _ in range(config.MAX_CONSECUTIVE_ENGINE_FAILURES - 1):
+        with pytest.raises(DocumentUnreadableError):
+            read(png())
+
+    reader.fail = False
+    read(png())
     assert worker_status()["status"] == "ok"
+    assert ocr._WORKER._engine_failures == 0
+
+    # A fresh run of failures still stops one short of the threshold.
+    reader.fail = True
+    for _ in range(config.MAX_CONSECUTIVE_ENGINE_FAILURES - 1):
+        with pytest.raises(DocumentUnreadableError):
+            read(png())
+
+    assert worker_status()["status"] == "ok"
+
+
+def test_a_shutting_down_service_refuses_new_work(monkeypatch):
+    reader = ThreadBoundReader()
+    monkeypatch.setattr(ocr, "_reader", lambda: reader)
+    ocr.begin_shutdown()
+
+    with pytest.raises(OcrUnavailableError):
+        read(png())
+    assert reader.calls == 0
 
 
 def test_a_sparse_page_is_read_again_in_bands(monkeypatch):
@@ -198,6 +285,76 @@ def test_a_document_with_too_many_pages_is_refused(monkeypatch):
         read_document(pdf(6), "application/pdf")
 
     assert reader.calls == 0
+
+
+def test_check_mime_type_calls_no_native_library(monkeypatch):
+    import pypdfium2
+    from PIL import Image as PillowImage
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("native library used on the request thread")
+
+    monkeypatch.setattr(pypdfium2, "PdfDocument", forbidden)
+    monkeypatch.setattr(PillowImage, "open", forbidden)
+
+    ocr._check_mime_type(pdf(1), "application/pdf")
+    ocr._check_mime_type(png(), "image/png")
+    with pytest.raises(ocr.UnsupportedDocumentError):
+        ocr._check_mime_type(pdf(1), "image/png")
+
+
+def test_pdfium_and_pillow_only_ever_run_on_the_worker_thread(monkeypatch):
+    import pypdfium2
+    from PIL import Image as PillowImage
+
+    reader = ThreadBoundReader()
+    monkeypatch.setattr(ocr, "_reader", lambda: reader)
+
+    calls: list[tuple[str, int]] = []
+    original_pdf_document = pypdfium2.PdfDocument
+    original_open = PillowImage.open
+
+    class RecordingDocument:
+        def __init__(self, *args, **kwargs):
+            calls.append(("pdfium", threading.get_ident()))
+            self._document = original_pdf_document(*args, **kwargs)
+
+        def __len__(self):
+            return len(self._document)
+
+        def __getitem__(self, index):
+            return self._document[index]
+
+        def close(self):
+            self._document.close()
+
+    def recording_open(*args, **kwargs):
+        calls.append(("pillow", threading.get_ident()))
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(pypdfium2, "PdfDocument", RecordingDocument)
+    monkeypatch.setattr(PillowImage, "open", recording_open)
+
+    documents = [(pdf(1), "application/pdf"), (png(), "image/png")] * 2
+    errors: list[BaseException] = []
+
+    def call(document):
+        try:
+            read_document(*document)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    threads = [threading.Thread(target=call, args=(document,)) for document in documents]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+    assert errors == []
+    assert {name for name, _ident in calls} == {"pdfium", "pillow"}
+    identities = {ident for _name, ident in calls}
+    assert len(identities) == 1
+    assert threading.get_ident() not in identities
 
 
 def test_a_document_at_the_page_limit_is_accepted(monkeypatch):
