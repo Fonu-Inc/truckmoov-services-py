@@ -456,6 +456,61 @@ class TestLicenceShapes:
 
         assert field(fields, "identification_number").value is None
 
+    @pytest.mark.parametrize(
+        "printed, expected",
+        [
+            ("LICENCE NO: AB 123 4567", "AB1234567"),
+            ("LICENCE NO: 1234 AB 56", "1234AB56"),
+            ("DL NO: AB12CD3456", "AB12CD3456"),
+            ("DRIVING LICENCE NUMBER: AB-1234-5678", "AB12345678"),
+            ("LICENCE NUMBER: 1234567 A", "1234567A"),
+            ("LICENCE NO AB1234567 EXPIRE 2027", "AB1234567"),
+            ("LICENCE NUMBER: AB 12 CD 3456", "AB12CD3456"),
+        ],
+    )
+    def test_reads_the_shapes_a_registry_may_print(self, printed, expected):
+        fields = extract_fields([printed])
+
+        assert field(fields, "identification_number").value == expected
+
+    @pytest.mark.parametrize(
+        "printed",
+        [
+            "LICENCE NO",
+            "LICENCE NUMBER:",
+            "LICENCE NO: 08031234567",
+            "LICENCE NO: 14/03/2021",
+            "LICENCE NO: 2024-03-14",
+            "LICENCE NO: AB123",
+            "LICENCE NO: ABCDEFGH",
+            "LICENCE NO: ABC123",
+            "LICENCE NO: AB123456789012345678901",
+        ],
+    )
+    def test_does_not_read_a_licence_number_from_what_is_not_one(self, printed):
+        fields = extract_fields([printed])
+
+        assert field(fields, "identification_number").value is None
+
+    def test_a_licence_value_below_the_label_is_read_in_its_invented_shape(self):
+        lines = [
+            Line("DL NO", (130, 300, 360, 330)),
+            Line("1234567AB", (790, 300, 1200, 330)),
+        ]
+
+        assert field(extract_fields(lines), "identification_number").value == "1234567AB"
+
+    def test_a_licence_number_equal_to_another_fields_value_is_not_reused(self):
+        lines = [
+            Line("RC NUMBER: RC1234567", (130, 300, 700, 330)),
+            Line("LICENCE NO", (130, 420, 360, 450)),
+            Line("RC1234567", (790, 420, 1200, 450)),
+        ]
+
+        fields = extract_fields(lines)
+        assert field(fields, "rc_number").value == "RC1234567"
+        assert field(fields, "identification_number").value is None
+
 
 class TestIdentifierComparison:
     def test_zeroes_an_identifier_that_differs_by_a_separator(self):

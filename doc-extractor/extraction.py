@@ -47,13 +47,11 @@ _NIN_PATTERN = re.compile(r"\b(\d{4})\s*(\d{3})\s*(\d{4})\b|\b(\d{11})\b")
 _DATE_PATTERN = re.compile(
     r"\b(\d{1,2}[/\-\s](?:\d{1,2}|[A-Za-z]{3,9})[/\-\s]\d{2,4})\b"
 )
-# A licence number is letters followed by digits, but registries differ on the
-# exact shape: two to four letters and five to twelve digits covers what is
-# printed in practice. The shape alone never decides the field: this is only
-# read from the value beside a label that names the licence. It is deliberately
-# contiguous, so a slash-separated reference number on the same card cannot be
-# mistaken for a licence number.
-_LICENCE_PATTERN = re.compile(r"\b([A-Z]{2,4}[\s-]?\d{5,12})\b", re.IGNORECASE)
+# The shape a licence number is printed in is not settled, so only the label
+# decides the field and the shape check below is deliberately loose.
+_LICENCE_RUN = re.compile(r"[A-Za-z0-9]+(?:[ -][A-Za-z0-9]+)*")
+_LICENCE_PIECE = re.compile(r"[A-Za-z]{1,4}|\d{2,}|(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{4,}")
+_MAX_LICENCE_PIECES = 5
 # A Nigerian mobile number is eleven digits and starts with a network prefix.
 # A number with exactly that shape is a phone before it is a NIN or a TIN, and
 # an ambiguous read has to be null rather than a wrong identifier.
@@ -78,21 +76,17 @@ _DATE_FORMATS = (
     "%d/%b/%Y",
 )
 
+_NIN_LABELS = ("nin", "national identification", "identification number")
+_LICENCE_LABELS = ("licence no", "licence number", "dl no", "driving licence number")
+
 _LABELS = {
     "organization_name": ("company name", "name of company", "business name", "registered name"),
     "rc_number": ("rc number", "rc no", "registration number", "company number"),
     "tax_identification_number": ("tin", "tax identification", "taxpayer identification"),
-    # A licence number is an identification number. The platform sends one
-    # label for ID cards, so the label set cannot depend on documentType.
-    "identification_number": (
-        "nin",
-        "national identification",
-        "identification number",
-        "licence no",
-        "licence number",
-        "dl no",
-        "driving licence number",
-    ),
+    # A licence number is an identification number: the platform sends one
+    # field for both, so which reader runs is decided by the label, not by
+    # documentType.
+    "identification_number": _NIN_LABELS + _LICENCE_LABELS,
     "address": ("address", "registered address", "office address", "service address"),
     "issued_on": ("date of issue", "issued on", "issue date", "date issued"),
 }
@@ -113,7 +107,7 @@ def _label_pattern(label: str) -> re.Pattern[str]:
 
 
 _LABEL_PATTERNS = {
-    field: tuple(_label_pattern(label) for label in labels)
+    field: tuple((label, _label_pattern(label)) for label in labels)
     for field, labels in _LABELS.items()
 }
 
@@ -250,11 +244,11 @@ def _candidates(field: str, entries: Sequence[_Line]) -> list[_Candidate]:
     if field == "issued_on":
         return _date_candidates(entries)
 
-    reader = _VALUE_READERS[field]
     found: list[_Candidate] = []
 
     for index, entry in enumerate(entries):
-        for start, end in _label_spans(field, entry.text):
+        for start, end, label in _label_spans(field, entry.text):
+            reader = _reader_for(field, label)
             tail = _tail(entry.text, end)
             if tail and not _labels_another_field(tail, field):
                 value = reader(tail)
@@ -301,11 +295,19 @@ def _candidates(field: str, entries: Sequence[_Line]) -> list[_Candidate]:
     return found
 
 
-def _label_spans(field: str, text: str) -> list[tuple[int, int]]:
+def _label_spans(field: str, text: str) -> list[tuple[int, int, str]]:
     spans = []
-    for pattern in _LABEL_PATTERNS[field]:
-        spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
+    for label, patterns in _LABEL_PATTERNS[field]:
+        spans.extend(
+            (match.start(), match.end(), label) for match in patterns.finditer(text)
+        )
     return spans
+
+
+def _reader_for(field: str, label: str) -> Callable[[str], str | None]:
+    if field == "identification_number":
+        return _read_licence if label in _LICENCE_LABELS else _read_nin
+    return _VALUE_READERS[field]
 
 
 def _tail(text: str, end: int) -> str:
@@ -386,7 +388,7 @@ def _labels_another_field(line: str, field: str) -> bool:
         pattern.search(line)
         for other, patterns in _LABEL_PATTERNS.items()
         if other != field
-        for pattern in patterns
+        for _label, pattern in patterns
     )
 
 
@@ -418,13 +420,36 @@ def _read_nin(line: str) -> str | None:
     return value
 
 
-def _read_identification(line: str) -> str | None:
-    """The NIN shape, or a licence number, but only beside this field's label."""
-    nin = _read_nin(line)
-    if nin:
-        return nin
-    match = _LICENCE_PATTERN.search(line)
-    return re.sub(r"[\s-]", "", match.group(1)).upper() if match else None
+def _read_licence(line: str) -> str | None:
+    """The alphanumeric token a licence number is printed as, whatever its shape."""
+    for run in _LICENCE_RUN.finditer(line):
+        text = run.group(0)
+        # A date on the same row is the expiry date, not a licence number.
+        if _DATE_PATTERN.search(text) or _parse_date(text) is not None:
+            continue
+
+        pieces: list[str] = []
+        for piece in re.split(r"[ -]", text):
+            # A word after the number (`EXPIRE`) is not part of it.
+            if not _LICENCE_PIECE.fullmatch(piece):
+                break
+            pieces.append(piece)
+
+        for count in range(min(_MAX_LICENCE_PIECES, len(pieces)), 0, -1):
+            value = "".join(pieces[:count]).upper()
+            if _is_licence_number(value):
+                return value
+    return None
+
+
+def _is_licence_number(value: str) -> bool:
+    if not 6 <= len(value) <= 20:
+        return False
+    if sum(character.isdigit() for character in value) < 4:
+        return False
+    if not any(character.isalpha() for character in value):
+        return False
+    return not _looks_like_phone(value)
 
 
 def _read_date(line: str) -> str | None:
@@ -522,7 +547,6 @@ _VALUE_READERS: dict[str, Callable[[str], str | None]] = {
     "organization_name": _read_text,
     "rc_number": _read_rc,
     "tax_identification_number": _read_tin,
-    "identification_number": _read_identification,
     "address": _read_address,
     "issued_on": _read_date,
 }
