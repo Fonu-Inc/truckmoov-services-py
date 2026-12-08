@@ -39,12 +39,10 @@ jobs:
           cache: pip
           cache-dependency-path: doc-extractor/requirements.txt
 
-      # The tests never load the OCR models, so Paddle itself is left out: only
-      # the packages the tests import are installed. Their versions come from
-      # the constraint file, so CI tests the same pillow and numpy the image
-      # ships, not whatever is current on the day.
+      # The tests never load the OCR models, so Paddle itself is left out; the
+      # constraint file pins what is installed.
       - name: Install dependencies
-        run: pip install --constraint requirements.txt pytest ruff pillow pypdfium2 numpy prometheus-client
+        run: pip install --constraint requirements.txt pytest ruff pillow pypdfium2 numpy prometheus-client PyJWT cryptography
 
       - name: Lint (ruff)
         run: ruff check .

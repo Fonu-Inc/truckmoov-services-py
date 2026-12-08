@@ -25,10 +25,22 @@ whitespace (and date punctuation), but two identifiers that differ in any digit,
 letter or separator still disagree. That is what keeps a marginal read out of a
 decision.
 
-OCR runs on one dedicated worker thread that owns the predictor, which is the
-only thread that may touch it. Request threads hand work to it through a
-bounded queue and wait. A predictor failure fails that request, rebuilds the
-model for the next one, and shows up in `/health`.
+OCR runs on one dedicated worker thread that owns the predictor, and that thread
+is also the only one that opens a PDF (PDFium) or decodes an image (Pillow):
+neither is safe to enter from two threads, even on different documents. Request
+threads do the pure-Python envelope checks and hand the rest to the worker
+through a bounded queue, then wait.
+
+A document the engine fails on is retried once, on a freshly built predictor,
+and answered `422` if it fails again; the worker stays up. Five documents in a
+row that fail mark the worker unhealthy, rebuild it and refuse new work until
+the pod restarts. Any success resets the count.
+
+The licence-number format has **not** been confirmed against a real or sandbox
+licence number. The reader accepts an alphanumeric token after a licence label
+(6–20 characters after removing single spaces and hyphens, at least four
+digits) and its output must be treated as unverified until a real number
+confirms the shape.
 
 ## API
 
@@ -49,21 +61,26 @@ re-run years later can be compared with this one.
 
 `/health` is open to the kubelet. It answers `200` with
 `{"status":"ok","engine":"paddleocr","ready":true,"restarts":0}` once the model
-is loaded, and `503` while it is loading (`"status":"loading"`) or after the
-worker failed (`"status":"unhealthy"`). It carries no document data and no free
-text from the worker. `/metrics` is on its own port and is also unauthenticated.
+is loaded, and `503` while it is loading (`"status":"loading"`) or once the
+worker has failed or is failing (`"status":"unhealthy"`). It carries no
+document data and no free text from the worker. `/metrics` is on its own port
+and is also unauthenticated.
 
 `/extract` answers:
 
-| Status | When |
-| --- | --- |
-| `400` | The envelope, base64, mime type or document is not readable, or over a limit |
-| `401` | No token, or a token that does not verify |
-| `403` | A valid token for another audience, caller or namespace |
-| `503` | The worker is saturated or unavailable; `Retry-After` is set (5 s busy, 30 s otherwise) |
+| Status | When | Retry? |
+| --- | --- | --- |
+| `400` | The envelope, base64, mime type, magic bytes, page count or page size is not readable, or over a limit | No |
+| `401` | No token, or a token that does not verify | No |
+| `403` | A valid token for another audience, caller or namespace | No |
+| `422` | `{"error": "document_unreadable"}`: the engine failed on this document twice | No |
+| `503` | The worker is saturated, unavailable, still loading, failing or shutting down; `Retry-After` is set (5 s busy, 30 s otherwise) | Yes |
 
-Every response of `400` or above closes the connection, so a body the server
-did not read cannot be parsed as the next request on a kept-alive socket.
+A `4xx` is a statement about the document, not about the service: retrying it
+sends the same bytes to the same result. A `4xx` goes to review, a `503` is
+retried by the caller. Every response of `400` or above closes the connection,
+so a body the server did not read cannot be parsed as the next request on a
+kept-alive socket.
 
 ## Authentication
 
@@ -111,10 +128,12 @@ being read is left to finish: the predictor cannot be interrupted safely.
 | `METRICS_PORT` | 9091 | Prometheus port, separate from the API |
 | `LOG_LEVEL` | INFO | Standard logging level |
 | `SERVICE_AUTH_DEV_SECRET` | — | Signs local-only development tokens; refused in a cluster |
+| `TOKEN_LEEWAY_SECONDS` | 30 | Clock skew tolerated on `exp` and `nbf` |
 | `OCR_LANGUAGE` | en | PaddleOCR language pack |
 | `OCR_RETRY_MIN_LINES` | 5 | A page with fewer lines is read again in bands |
 | `OCR_WORKER_TIMEOUT_SECONDS` | 55 | Longest a request waits for the worker (below the caller's 60 s) |
 | `OCR_MAX_QUEUE` | 16 | Jobs queued behind the one being read |
+| `MAX_CONSECUTIVE_ENGINE_FAILURES` | 5 | Unreadable documents in a row before the worker is declared broken |
 | `OCR_WARMUP_TIMEOUT_SECONDS` | 300 | How long startup waits for the model |
 | `MAX_CONCURRENT_REQUESTS` | 32 | Requests admitted at once |
 | `REQUEST_TIMEOUT_SECONDS` | 30 | Socket read timeout per request |
@@ -159,14 +178,44 @@ one with different fonts, spacing and layout that was never used to tune a rule.
     cd doc-extractor
     .venv/bin/python eval/generate_documents.py --out eval/build
     .venv/bin/python eval/generate_documents.py --out eval/build-heldout --variant heldout --seed 991
-    .venv/bin/python eval/harness.py measure --build eval/build --url http://127.0.0.1:3806/extract
-    .venv/bin/python eval/harness.py heldout --build eval/build-heldout
-    .venv/bin/python eval/harness.py concurrency --level 10
+    .venv/bin/python eval/harness.py measure --build eval/build --url http://127.0.0.1:3807/extract
+    .venv/bin/python eval/harness.py concurrency --level 10 --repeats 3 --restart-cmd '...'
     .venv/bin/python eval/harness.py reconnect
-    .venv/bin/python eval/harness.py report      # the long narrative report, reads eval/build/raw
-    .venv/bin/python eval/harness.py compare
+    .venv/bin/python eval/harness.py report        # eval/build/raw -> ~/ocr-results/results.md
+    .venv/bin/python eval/harness.py heldout --build eval/build-heldout
 
-The harness starts nothing: run the service first and pass `--url`/`--health`.
-`measure` writes `raw/sequential.jsonl` into the build, so a re-run of the same
-build overwrites it; `heldout` reads that and writes `~/ocr-results/results-heldout.md`,
-where a wrong identifier count above zero is a failure whatever else the table says.
+The harness reports what the service answered and nothing else: right and
+usable right (right with confidence above 0), wrong, empty and spurious values,
+and the difference between a parallel response and the sequential one, field by
+field. A request that has to be retried is recorded with the first attempt's
+failure and counted as a failure unless the table separates it.
+
+`measure` writes `raw/sequential.jsonl` into the build, so a re-run overwrites
+it; `concurrency` appends to `raw/concurrency.jsonl`. Both files are what
+`report` scores, so a report can be re-derived without the service.
+
+The harness starts nothing, but the predictor is per-process: a parallel level
+only measures itself if the service has just started. Pass `--restart-cmd` (a
+shell command that replaces the process and returns once the new one is on its
+way, e.g. `pkill -f 'server[.]py'; while pgrep -f 'server[.]py' >/dev/null; do
+sleep 1; done; SERVICE_AUTH_DEV_SECRET=... nohup .venv/bin/python server.py &`),
+which the harness runs before every repeat and then waits for in `/health`.
+`--repeats` refuses to run more than once without it. Restart between levels
+too, either by running `--restart-cmd` per level or by starting the process
+before each one.
+
+Wait for the old process to exit instead of sleeping a fixed time: SIGTERM lets
+in-flight work finish, so the ports stay bound for up to
+`SHUTDOWN_GRACE_SECONDS` and a replacement started too early exits with
+`Address already in use`.
+
+What the synthetic corpus cannot show, so read the numbers as an upper bound:
+
+- one script, one font family, one size per role, no handwriting, stamps,
+  signatures, folds, staples, holograms or security print;
+- the degraded variants are rotation, a light gradient, noise and JPEG — no
+  motion blur, autofocus hunt, fingers or laminate reflections;
+- the low-contrast variant is a uniform fade, not patchy real fading;
+- ten to twenty-six invented identities, so a one-document difference is noise;
+- two-page PDFs are two clean renders, not two separately skewed scans;
+- numbers are realistic in shape but valid against no registry.
