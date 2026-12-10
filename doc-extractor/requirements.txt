@@ -1,6 +1,6 @@
 # 3.x changed the PaddleOCR API; paddle imports setuptools at runtime.
 paddleocr==2.10.0
-paddlepaddle==3.0.0
+paddlepaddle==3.3.1
 setuptools
 pillow>=10.0.0
 pypdfium2>=4.30.0
