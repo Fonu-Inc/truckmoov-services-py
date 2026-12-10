@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0csolver.proto\x12\x06solver\"\xc1\x01\n\nPDPRequest\x12\x17\n\x0f\x64uration_matrix\x18\x01 \x03(\x03\x12\x13\n\x0bmatrix_size\x18\x02 \x01(\x05\x12\x19\n\x04jobs\x18\x03 \x03(\x0b\x32\x0b.solver.Job\x12\x1d\n\x10vehicle_capacity\x18\x04 \x01(\x05H\x00\x88\x01\x01\x12\x1f\n\x12max_route_duration\x18\x05 \x01(\x03H\x01\x88\x01\x01\x42\x13\n\x11_vehicle_capacityB\x15\n\x13_max_route_duration\"_\n\x03Job\x12\n\n\x02id\x18\x01 \x01(\t\x12\x14\n\x0cpickup_index\x18\x02 \x01(\x05\x12\x16\n\x0e\x64\x65livery_index\x18\x03 \x01(\x05\x12\x13\n\x06\x64\x65mand\x18\x04 \x01(\x05H\x00\x88\x01\x01\x42\t\n\x07_demand\"o\n\x0bPDPSolution\x12#\n\rordered_stops\x18\x01 \x03(\x0b\x32\x0c.solver.Stop\x12\x16\n\x0etotal_duration\x18\x02 \x01(\x03\x12#\n\x06status\x18\x03 \x01(\x0e\x32\x13.solver.SolveStatus\"g\n\x04Stop\x12\r\n\x05index\x18\x01 \x01(\x05\x12\x0e\n\x06job_id\x18\x02 \x01(\t\x12#\n\tstop_type\x18\x03 \x01(\x0e\x32\x10.solver.StopType\x12\x1b\n\x13\x63umulative_duration\x18\x04 \x01(\x03\"\x07\n\x05\x45mpty\" \n\x0eHealthResponse\x12\x0e\n\x06status\x18\x01 \x01(\t*8\n\x0bSolveStatus\x12\x0b\n\x07SUCCESS\x10\x00\x12\x0f\n\x0bNO_SOLUTION\x10\x01\x12\x0b\n\x07TIMEOUT\x10\x02*$\n\x08StopType\x12\n\n\x06PICKUP\x10\x00\x12\x0c\n\x08\x44\x45LIVERY\x10\x01\x32s\n\x0bRouteSolver\x12\x33\n\x08SolvePDP\x12\x12.solver.PDPRequest\x1a\x13.solver.PDPSolution\x12/\n\x06Health\x12\r.solver.Empty\x1a\x16.solver.HealthResponseBCZAgithub.com/truckmoov/services-go/api/proto/gen/solver/v1;solverv1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0csolver.proto\x12\x06solver\"\x89\x02\n\nPDPRequest\x12\x17\n\x0f\x64uration_matrix\x18\x01 \x03(\x03\x12\x13\n\x0bmatrix_size\x18\x02 \x01(\x05\x12\x19\n\x04jobs\x18\x03 \x03(\x0b\x32\x0b.solver.Job\x12\x1d\n\x10vehicle_capacity\x18\x04 \x01(\x05H\x00\x88\x01\x01\x12\x1f\n\x12max_route_duration\x18\x05 \x01(\x03H\x01\x88\x01\x01\x12\x1d\n\x06visits\x18\x06 \x03(\x0b\x32\r.solver.Visit\x12\'\n\x0bprecedences\x18\x07 \x03(\x0b\x32\x12.solver.PrecedenceB\x13\n\x11_vehicle_capacityB\x15\n\x13_max_route_duration\"\"\n\x05Visit\x12\n\n\x02id\x18\x01 \x01(\t\x12\r\n\x05index\x18\x02 \x01(\x05\"7\n\nPrecedence\x12\x14\n\x0c\x62\x65\x66ore_index\x18\x01 \x01(\x05\x12\x13\n\x0b\x61\x66ter_index\x18\x02 \x01(\x05\"_\n\x03Job\x12\n\n\x02id\x18\x01 \x01(\t\x12\x14\n\x0cpickup_index\x18\x02 \x01(\x05\x12\x16\n\x0e\x64\x65livery_index\x18\x03 \x01(\x05\x12\x13\n\x06\x64\x65mand\x18\x04 \x01(\x05H\x00\x88\x01\x01\x42\t\n\x07_demand\"o\n\x0bPDPSolution\x12#\n\rordered_stops\x18\x01 \x03(\x0b\x32\x0c.solver.Stop\x12\x16\n\x0etotal_duration\x18\x02 \x01(\x03\x12#\n\x06status\x18\x03 \x01(\x0e\x32\x13.solver.SolveStatus\"g\n\x04Stop\x12\r\n\x05index\x18\x01 \x01(\x05\x12\x0e\n\x06job_id\x18\x02 \x01(\t\x12#\n\tstop_type\x18\x03 \x01(\x0e\x32\x10.solver.StopType\x12\x1b\n\x13\x63umulative_duration\x18\x04 \x01(\x03\"\x07\n\x05\x45mpty\" \n\x0eHealthResponse\x12\x0e\n\x06status\x18\x01 \x01(\t*8\n\x0bSolveStatus\x12\x0b\n\x07SUCCESS\x10\x00\x12\x0f\n\x0bNO_SOLUTION\x10\x01\x12\x0b\n\x07TIMEOUT\x10\x02*/\n\x08StopType\x12\n\n\x06PICKUP\x10\x00\x12\x0c\n\x08\x44\x45LIVERY\x10\x01\x12\t\n\x05VISIT\x10\x02\x32s\n\x0bRouteSolver\x12\x33\n\x08SolvePDP\x12\x12.solver.PDPRequest\x1a\x13.solver.PDPSolution\x12/\n\x06Health\x12\r.solver.Empty\x1a\x16.solver.HealthResponseBCZAgithub.com/truckmoov/services-go/api/proto/gen/solver/v1;solverv1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -32,22 +32,26 @@ _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'solver_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'ZAgithub.com/truckmoov/services-go/api/proto/gen/solver/v1;solverv1'
-  _globals['_SOLVESTATUS']._serialized_start=578
-  _globals['_SOLVESTATUS']._serialized_end=634
-  _globals['_STOPTYPE']._serialized_start=636
-  _globals['_STOPTYPE']._serialized_end=672
+  _globals['_SOLVESTATUS']._serialized_start=743
+  _globals['_SOLVESTATUS']._serialized_end=799
+  _globals['_STOPTYPE']._serialized_start=801
+  _globals['_STOPTYPE']._serialized_end=848
   _globals['_PDPREQUEST']._serialized_start=25
-  _globals['_PDPREQUEST']._serialized_end=218
-  _globals['_JOB']._serialized_start=220
-  _globals['_JOB']._serialized_end=315
-  _globals['_PDPSOLUTION']._serialized_start=317
-  _globals['_PDPSOLUTION']._serialized_end=428
-  _globals['_STOP']._serialized_start=430
-  _globals['_STOP']._serialized_end=533
-  _globals['_EMPTY']._serialized_start=535
-  _globals['_EMPTY']._serialized_end=542
-  _globals['_HEALTHRESPONSE']._serialized_start=544
-  _globals['_HEALTHRESPONSE']._serialized_end=576
-  _globals['_ROUTESOLVER']._serialized_start=674
-  _globals['_ROUTESOLVER']._serialized_end=789
+  _globals['_PDPREQUEST']._serialized_end=290
+  _globals['_VISIT']._serialized_start=292
+  _globals['_VISIT']._serialized_end=326
+  _globals['_PRECEDENCE']._serialized_start=328
+  _globals['_PRECEDENCE']._serialized_end=383
+  _globals['_JOB']._serialized_start=385
+  _globals['_JOB']._serialized_end=480
+  _globals['_PDPSOLUTION']._serialized_start=482
+  _globals['_PDPSOLUTION']._serialized_end=593
+  _globals['_STOP']._serialized_start=595
+  _globals['_STOP']._serialized_end=698
+  _globals['_EMPTY']._serialized_start=700
+  _globals['_EMPTY']._serialized_end=707
+  _globals['_HEALTHRESPONSE']._serialized_start=709
+  _globals['_HEALTHRESPONSE']._serialized_end=741
+  _globals['_ROUTESOLVER']._serialized_start=850
+  _globals['_ROUTESOLVER']._serialized_end=965
 # @@protoc_insertion_point(module_scope)

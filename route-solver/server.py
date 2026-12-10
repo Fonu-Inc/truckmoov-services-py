@@ -14,7 +14,15 @@ from prometheus_client import start_http_server
 import config
 import metrics
 from generated import solver_pb2, solver_pb2_grpc
-from solver import InvalidSolveRequestError, Job, SolveStatus, StopType, solve_pdp
+from solver import (
+    InvalidSolveRequestError,
+    Job,
+    Precedence,
+    SolveStatus,
+    StopType,
+    Visit,
+    solve_pdp,
+)
 
 _STATUS_MAP = {
     SolveStatus.SUCCESS: solver_pb2.SUCCESS,
@@ -25,6 +33,7 @@ _STATUS_MAP = {
 _STOP_TYPE_MAP = {
     StopType.PICKUP: solver_pb2.PICKUP,
     StopType.DELIVERY: solver_pb2.DELIVERY,
+    StopType.VISIT: solver_pb2.VISIT,
 }
 
 
@@ -111,10 +120,15 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
             for j in request.jobs
         ]
 
+        visits = [Visit(id=v.id, index=v.index) for v in request.visits]
+        precedences = [Precedence(before_index=p.before_index, after_index=p.after_index) for p in request.precedences]
         capacity = request.vehicle_capacity if request.HasField("vehicle_capacity") else 0
         max_duration = request.max_route_duration if request.HasField("max_route_duration") else 0
 
-        log.info("solving pdp: jobs=%d matrix_size=%d", len(jobs), request.matrix_size)
+        log.info(
+            "solving pdp: jobs=%d visits=%d precedences=%d matrix_size=%d",
+            len(jobs), len(visits), len(precedences), request.matrix_size,
+        )
 
         start = time.perf_counter()
         try:
@@ -126,6 +140,8 @@ class RouteSolverServicer(solver_pb2_grpc.RouteSolverServicer):
                 max_route_duration=max_duration,
                 time_limit_seconds=config.SOLVER_TIME_LIMIT_SECONDS,
                 max_matrix_size=config.MAX_MATRIX_SIZE,
+                visits=visits,
+                precedences=precedences,
             )
         except InvalidSolveRequestError as err:
             metrics.SOLVE_STATUS_TOTAL.labels(status="INVALID_ARGUMENT").inc()

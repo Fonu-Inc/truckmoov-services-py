@@ -15,6 +15,7 @@ class SolveStatus(Enum):
 class StopType(Enum):
     PICKUP = "PICKUP"
     DELIVERY = "DELIVERY"
+    VISIT = "VISIT"
 
 
 @dataclass
@@ -23,6 +24,18 @@ class Job:
     pickup_index: int
     delivery_index: int
     demand: int = 1
+
+
+@dataclass
+class Visit:
+    id: str
+    index: int
+
+
+@dataclass
+class Precedence:
+    before_index: int
+    after_index: int
 
 
 @dataclass
@@ -52,6 +65,8 @@ def _validate_solve_request(
     matrix_size: int,
     jobs: list[Job],
     max_matrix_size: int,
+    visits: list[Visit],
+    precedences: list[Precedence],
 ) -> None:
     if matrix_size < 0:
         raise InvalidSolveRequestError(f"matrix_size must be non-negative, got {matrix_size}")
@@ -70,12 +85,27 @@ def _validate_solve_request(
                 )
         if job.demand < 0:
             raise InvalidSolveRequestError(f"job {job.id!r} demand must be non-negative, got {job.demand}")
+    for visit in visits:
+        if not (0 <= visit.index < matrix_size):
+            raise InvalidSolveRequestError(
+                f"visit {visit.id!r} index {visit.index} is out of range for matrix_size {matrix_size}"
+            )
+    for rule in precedences:
+        if not (1 <= rule.before_index < matrix_size and 1 <= rule.after_index < matrix_size):
+            raise InvalidSolveRequestError(
+                f"precedence {rule.before_index}->{rule.after_index} is out of range for matrix_size {matrix_size}"
+            )
+        if rule.before_index == rule.after_index:
+            raise InvalidSolveRequestError(f"precedence {rule.before_index}->{rule.after_index} names one node twice")
     # OR-Tools visits every node exactly once and node 0 is the driver: a job on node 0 segfaults
     # the process, and a shared or unused node breaks the stop mapping.
-    stops = sorted(index for job in jobs for index in (job.pickup_index, job.delivery_index))
-    if jobs and stops != list(range(1, matrix_size)):
+    stops = sorted(
+        [index for job in jobs for index in (job.pickup_index, job.delivery_index)]
+        + [visit.index for visit in visits]
+    )
+    if (jobs or visits) and stops != list(range(1, matrix_size)):
         raise InvalidSolveRequestError(
-            "every node 1..matrix_size-1 must be exactly one pickup or delivery; node 0 is the driver"
+            "every node 1..matrix_size-1 must be exactly one pickup, delivery or visit; node 0 is the driver"
         )
 
 
@@ -87,10 +117,14 @@ def solve_pdp(
     max_route_duration: int = 0,
     time_limit_seconds: int = 5,
     max_matrix_size: int = DEFAULT_MAX_MATRIX_SIZE,
+    visits: list[Visit] | None = None,
+    precedences: list[Precedence] | None = None,
 ) -> SolveResult:
-    _validate_solve_request(duration_matrix, matrix_size, jobs, max_matrix_size)
+    visits = visits or []
+    precedences = precedences or []
+    _validate_solve_request(duration_matrix, matrix_size, jobs, max_matrix_size, visits, precedences)
 
-    if not jobs:
+    if not jobs and not visits:
         return SolveResult(status=SolveStatus.SUCCESS)
 
     matrix = _reshape_matrix(duration_matrix, matrix_size)
@@ -114,6 +148,17 @@ def solve_pdp(
             duration_dim.CumulVar(pickup_node) <= duration_dim.CumulVar(delivery_node)
         )
 
+    if precedences:
+        # Counts stops rather than seconds, so two stops at one place still keep their order.
+        sequence_cb_index = routing.RegisterTransitCallback(lambda _from, _to: 1)
+        routing.AddDimension(sequence_cb_index, 0, matrix_size, True, "Sequence")
+        sequence_dim = routing.GetDimensionOrDie("Sequence")
+        for rule in precedences:
+            solver.Add(
+                sequence_dim.CumulVar(manager.NodeToIndex(rule.before_index))
+                < sequence_dim.CumulVar(manager.NodeToIndex(rule.after_index))
+            )
+
     if vehicle_capacity > 0:
         demand_cb_index = _register_demand_vector(routing, jobs, matrix_size)
         routing.AddDimensionWithVehicleCapacity(
@@ -128,7 +173,7 @@ def solve_pdp(
             return SolveResult(status=SolveStatus.TIMEOUT)
         return SolveResult(status=SolveStatus.NO_SOLUTION)
 
-    return _extract_solution(manager, routing, assignment, duration_dim, jobs)
+    return _extract_solution(manager, routing, assignment, duration_dim, jobs, visits)
 
 
 def _reshape_matrix(flat: list[int], n: int) -> list[list[int]]:
@@ -163,11 +208,14 @@ def _extract_solution(
     assignment,
     duration_dim,
     jobs: list[Job],
+    visits: list[Visit],
 ) -> SolveResult:
     stop_map: dict[int, tuple[str, StopType]] = {}
     for job in jobs:
         stop_map[job.pickup_index] = (job.id, StopType.PICKUP)
         stop_map[job.delivery_index] = (job.id, StopType.DELIVERY)
+    for visit in visits:
+        stop_map[visit.index] = (visit.id, StopType.VISIT)
 
     stops: list[Stop] = []
     index = routing.Start(0)

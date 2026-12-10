@@ -1,6 +1,14 @@
 import pytest
 
-from solver import InvalidSolveRequestError, Job, SolveStatus, StopType, solve_pdp
+from solver import (
+    InvalidSolveRequestError,
+    Job,
+    Precedence,
+    SolveStatus,
+    StopType,
+    Visit,
+    solve_pdp,
+)
 
 
 def _flat(matrix: list[list[int]]) -> list[int]:
@@ -176,3 +184,54 @@ def test_does_not_count_a_return_to_the_driver_start():
 
     assert result.status == SolveStatus.SUCCESS
     assert result.total_duration == 3100
+
+
+def test_keeps_in_between_stops_between_the_job_pickup_and_delivery():
+    # Minutes between depot, Lagos(1), Ibadan(2), Ogbomosho(3), Ilorin(4), Lokoja(5), Ore(6), Abuja(7).
+    # Ore is closest to the depot, so without precedences it would be visited before Lagos.
+    minutes = [
+        [0, 20, 140, 260, 300, 560, 10, 790],
+        [20, 0, 130, 250, 290, 550, 180, 780],
+        [140, 130, 0, 110, 160, 400, 200, 620],
+        [260, 250, 110, 0, 55, 380, 320, 510],
+        [300, 290, 160, 55, 0, 330, 360, 460],
+        [560, 550, 400, 380, 330, 0, 450, 200],
+        [10, 180, 200, 320, 360, 450, 0, 700],
+        [790, 780, 620, 510, 460, 200, 700, 0],
+    ]
+    jobs = [
+        Job(id="main", pickup_index=1, delivery_index=7),
+        Job(id="a", pickup_index=2, delivery_index=5),
+        Job(id="b", pickup_index=3, delivery_index=4),
+    ]
+    middle = [2, 3, 4, 5, 6]
+    precedences = [Precedence(1, i) for i in middle] + [Precedence(i, 7) for i in middle]
+
+    result = solve_pdp(
+        _flat(minutes), 8, jobs, max_route_duration=7 * 86400,
+        visits=[Visit(id="main", index=6)], precedences=precedences,
+    )
+
+    assert result.status == SolveStatus.SUCCESS
+    order = [stop.index for stop in result.ordered_stops]
+    assert order[0] == 1 and order[-1] == 7
+    assert sorted(order) == list(range(1, 8))
+    assert order.index(2) < order.index(5) and order.index(3) < order.index(4)
+    assert next(s for s in result.ordered_stops if s.index == 6).stop_type == StopType.VISIT
+
+
+def test_precedence_holds_for_stops_at_the_same_place():
+    matrix = [[0, 5, 5, 9], [5, 0, 0, 4], [5, 0, 0, 4], [9, 4, 4, 0]]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=3)]
+    result = solve_pdp(
+        _flat(matrix), 4, jobs,
+        visits=[Visit(id="j1", index=2)], precedences=[Precedence(2, 1)],
+    )
+
+    assert [stop.index for stop in result.ordered_stops] == [2, 1, 3]
+
+
+def test_rejects_a_precedence_outside_the_matrix():
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    with pytest.raises(InvalidSolveRequestError, match="out of range"):
+        solve_pdp([1] * 9, 3, jobs, precedences=[Precedence(1, 5)])
