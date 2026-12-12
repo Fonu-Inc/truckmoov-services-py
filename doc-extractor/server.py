@@ -1,6 +1,5 @@
 import base64
 import binascii
-import hmac
 import json
 import logging
 import signal
@@ -16,6 +15,12 @@ import config
 import metrics
 from extraction import extract_fields, reconcile
 from ocr import ENGINE, UnsupportedDocumentError, engine_version, read_document
+from service_auth import (
+    SERVICE_TOKEN_HEADER,
+    ServiceTokenVerifier,
+    fetch_cluster_keys,
+    in_cluster,
+)
 
 logger = logging.getLogger("doc-extractor")
 
@@ -85,7 +90,11 @@ class Handler(BaseHTTPRequestHandler):
     def _extract(self, payload: dict) -> dict:
         content = _decode(payload)
         first, second = read_document(content, payload["mimeType"])
-        fields = reconcile(extract_fields(first.lines), extract_fields(second.lines))
+        document_type = payload["documentType"]
+        fields = reconcile(
+            extract_fields(first.lines, document_type),
+            extract_fields(second.lines, document_type),
+        )
 
         for field in fields:
             if field.confidence == 0.0 and field.value is not None:
@@ -112,16 +121,9 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _authorised(self) -> bool:
-        if not config.DOC_EXTRACTOR_AUTH_TOKEN:
+        if VERIFIER is None:
             return config.AUTH_OPTIONAL
-
-        header = self.headers.get("authorization", "")
-        prefix = "bearer "
-        if not header.lower().startswith(prefix):
-            return False
-        return hmac.compare_digest(
-            header[len(prefix) :].strip().encode(), config.DOC_EXTRACTOR_AUTH_TOKEN.encode()
-        )
+        return VERIFIER.verify(self.headers.get(SERVICE_TOKEN_HEADER)) is not None
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("content-length") or 0)
@@ -157,6 +159,20 @@ class Handler(BaseHTTPRequestHandler):
         """Silences the default stderr access log; this service logs as JSON."""
 
 
+def _verifier() -> ServiceTokenVerifier | None:
+    if not in_cluster() and not config.SERVICE_AUTH_DEV_SECRET:
+        return None
+    return ServiceTokenVerifier(
+        config.SERVICE_NAME,
+        config.ALLOWED_CALLERS,
+        dev_secret=config.SERVICE_AUTH_DEV_SECRET,
+        cluster_keys=fetch_cluster_keys if in_cluster() else None,
+    )
+
+
+VERIFIER: ServiceTokenVerifier | None = None
+
+
 def _decode(payload: dict) -> bytes:
     try:
         content = base64.b64decode(payload["contentBase64"], validate=True)
@@ -173,13 +189,15 @@ def _decode(payload: dict) -> bytes:
 def main() -> None:
     _setup_logging()
 
-    if not config.DOC_EXTRACTOR_AUTH_TOKEN and not config.AUTH_OPTIONAL:
+    global VERIFIER
+    VERIFIER = _verifier()
+    if VERIFIER is None and not config.AUTH_OPTIONAL:
         logger.error(
-            "doc_extractor_auth_token_unset: refusing to start. "
-            "Identity documents pass through this service."
+            "service_auth_unavailable: refusing to start outside the cluster without "
+            "SERVICE_AUTH_DEV_SECRET. Identity documents pass through this service."
         )
         sys.exit(1)
-    if not config.DOC_EXTRACTOR_AUTH_TOKEN:
+    if VERIFIER is None:
         logger.warning("doc_extractor_auth_disabled: AUTH_OPTIONAL is set")
 
     start_http_server(config.METRICS_PORT)

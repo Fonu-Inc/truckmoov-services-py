@@ -11,7 +11,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py config.py extraction.py ocr.py metrics.py ./
+COPY server.py config.py extraction.py ocr.py metrics.py service_auth.py ./
 
 # Models baked in at build: the runtime user has no writable home to download to.
 ENV HOME=/app

@@ -14,20 +14,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import config  # noqa: E402
 import server  # noqa: E402
+from service_auth import ServiceTokenVerifier, dev_token  # noqa: E402
+
+SECRET = "s3cret"
 
 
 @pytest.fixture
 def url(monkeypatch):
-    monkeypatch.setattr(config, "DOC_EXTRACTOR_AUTH_TOKEN", "s3cret")
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    monkeypatch.setattr(
+        server, "VERIFIER", ServiceTokenVerifier("doc-extractor", frozenset({"auth"}), SECRET)
+    )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_port}/extract"
     httpd.shutdown()
 
 
-def post(url, body, token="s3cret"):
+def post(url, body, token=None):
     request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
-    request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("x-service-token", token or dev_token(SECRET, "auth", "doc-extractor"))
     try:
         with urllib.request.urlopen(request) as response:
             return response.status
@@ -48,8 +54,19 @@ def test_rejects_a_wrong_token(url):
     assert post(url, document(b"x", "image/png"), token="wrong") == 401
 
 
-def test_rejects_a_token_with_non_ascii_text(url):
-    assert post(url, document(b"x", "image/png"), token="s3crét") == 401
+def test_rejects_a_token_signed_with_another_secret(url):
+    token = dev_token("other", "auth", "doc-extractor")
+    assert post(url, document(b"x", "image/png"), token=token) == 401
+
+
+def test_rejects_a_caller_other_than_auth(url):
+    token = dev_token(SECRET, "fleet", "doc-extractor")
+    assert post(url, document(b"x", "image/png"), token=token) == 401
+
+
+def test_rejects_a_token_for_another_audience(url):
+    token = dev_token(SECRET, "auth", "fleet")
+    assert post(url, document(b"x", "image/png"), token=token) == 401
 
 
 def test_rejects_a_body_that_is_not_an_object(url):

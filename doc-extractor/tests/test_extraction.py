@@ -128,6 +128,88 @@ class TestReconciliation:
         assert reconciled[0].confidence == 0.0
 
 
+def full_name(lines, document_type="identification_card"):
+    return field(extract_fields(lines, document_type), "full_name")
+
+
+class TestFullName:
+    def test_orders_a_nin_card_as_first_middle_last(self):
+        name = full_name(
+            [
+                "FEDERAL REPUBLIC OF NIGERIA",
+                "NATIONAL IDENTITY CARD",
+                "Surname/Nom",
+                "ADEBAYO",
+                "Given Names/Prénoms",
+                "JOHN OLUWASEUN",
+                "Date of Birth",
+                "01 JAN 1990",
+            ]
+        )
+
+        assert name.value == "JOHN OLUWASEUN ADEBAYO"
+        assert name.confidence == 0.9
+
+    def test_reads_each_part_written_after_its_label(self):
+        name = full_name(
+            ["Surname: Okafor", "First Name: Chinedu", "Middle Name: Emeka", "NIN: 12345678901"]
+        )
+
+        assert name.value == "Chinedu Emeka Okafor"
+
+    def test_reads_a_drivers_licence_with_last_name_and_other_names(self):
+        name = full_name(
+            ["DRIVER'S LICENCE", "Last Name", "BELLO", "First Name", "AMINA", "Other Names", "HAUWA"]
+        )
+
+        assert name.value == "AMINA HAUWA BELLO"
+
+    def test_leaves_out_a_middle_name_printed_as_blank(self):
+        assert full_name(["Surname: BELLO", "First Name: AMINA", "Middle Name: NIL"]).value == "AMINA BELLO"
+        assert full_name(["Surname: BELLO", "First Name: AMINA", "Middle Name", "Sex F"]).value == "AMINA BELLO"
+
+    def test_drops_titles(self):
+        assert full_name(["Surname: BELLO", "First Name: MRS. AMINA"]).value == "AMINA BELLO"
+
+    def test_splits_two_labels_on_one_line(self):
+        assert full_name(["Surname ADEBAYO First Name JOHN"]).value == "JOHN ADEBAYO"
+
+    def test_keeps_hyphens_apostrophes_and_letter_case(self):
+        assert full_name(["Surname: O'Neil-Ade", "First Name: Ngozi"]).value == "Ngozi O'Neil-Ade"
+
+    def test_reads_a_single_name_line_as_printed(self):
+        name = full_name(["NATIONAL DRIVERS LICENCE", "Name: ADEBAYO JOHN", "Date of Birth 01-01-1990"])
+
+        assert name.value == "ADEBAYO JOHN"
+        assert name.confidence == 0.9
+
+    def test_prefers_labelled_parts_to_a_single_name_line(self):
+        name = full_name(["Full Name: ADEBAYO JOHN", "Surname: ADEBAYO", "First Name: JOHN", "Middle Name: OLU"])
+
+        assert name.value == "JOHN OLU ADEBAYO"
+
+    def test_does_not_read_the_next_label_as_a_name(self):
+        name = full_name(["Surname", "First Name", "JOHN"])
+
+        assert name.value is None
+        assert name.confidence == 0.0
+
+    def test_does_not_read_a_number_as_a_name(self):
+        assert full_name(["Surname: 12345678901", "First Name: JOHN"]).value is None
+
+    def test_does_not_guess_a_name_from_an_unlabelled_headline(self):
+        assert full_name(["FEDERAL REPUBLIC OF NIGERIA", "JOHN ADEBAYO"]).value is None
+
+    def test_reads_no_name_from_other_documents(self):
+        name = full_name(["Surname: ADEBAYO", "First Name: JOHN"], document_type="cac_document")
+
+        assert name.value is None
+        assert name.confidence == 0.0
+
+    def test_needs_a_first_name_and_a_surname(self):
+        assert full_name(["Surname: ADEBAYO"]).value is None
+
+
 class TestShape:
     def test_always_reports_every_field(self):
         assert {entry.field for entry in extract_fields([])} == {
@@ -137,4 +219,5 @@ class TestShape:
             "identification_number",
             "address",
             "issued_on",
+            "full_name",
         }

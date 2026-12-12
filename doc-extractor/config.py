@@ -26,9 +26,12 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
 
 
-# Shared-secret bearer token, checked against the Authorization header. The
-# documents passing through here are identity documents, so the service fails
-# closed: with no token set it refuses to start rather than serving them to
-# anything that can reach the port.
-DOC_EXTRACTOR_AUTH_TOKEN: str = os.getenv("DOC_EXTRACTOR_AUTH_TOKEN", "")
+# Callers present a Kubernetes service account token bound to this audience.
+# The documents passing through here are identity documents, so the service
+# fails closed: outside the cluster, with no dev secret, it refuses to start.
+SERVICE_NAME: str = os.getenv("SERVICE_NAME", "doc-extractor")
+ALLOWED_CALLERS: frozenset[str] = frozenset(
+    name.strip() for name in os.getenv("ALLOWED_CALLERS", "auth").split(",") if name.strip()
+)
+SERVICE_AUTH_DEV_SECRET: str = os.getenv("SERVICE_AUTH_DEV_SECRET", "")
 AUTH_OPTIONAL: bool = _env_bool("AUTH_OPTIONAL", False)

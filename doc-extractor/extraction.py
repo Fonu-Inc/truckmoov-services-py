@@ -18,7 +18,11 @@ FIELDS = (
     "identification_number",
     "address",
     "issued_on",
+    "full_name",
 )
+
+# The only document a person's name is read from.
+NAME_DOCUMENT_TYPES = ("identification_card",)
 
 # A label is only trusted when it sits on, or immediately before, the value.
 # Scanning the whole page for a loose number pattern is what produces the
@@ -56,14 +60,17 @@ class ExtractedField:
     confidence: float
 
 
-def extract_fields(lines: Sequence[str]) -> list[ExtractedField]:
+def extract_fields(
+    lines: Sequence[str], document_type: str | None = None
+) -> list[ExtractedField]:
     """Best reading of each field from one OCR pass."""
     cleaned = [_collapse(line) for line in lines if _collapse(line)]
 
     return [
         ExtractedField(field, *_read(field, cleaned))
         for field in FIELDS
-    ]
+        if field != "full_name"
+    ] + [ExtractedField("full_name", *_read_full_name(cleaned, document_type))]
 
 
 def reconcile(
@@ -199,6 +206,114 @@ _FALLBACKS: dict[str, Callable[[Sequence[str]], str | None]] = {
     "rc_number": lambda lines: next(filter(None, map(_read_rc, lines)), None),
     "issued_on": lambda lines: _first_match(_DATE_PATTERN, lines),
 }
+
+
+_NAME_PART_LABELS = {
+    "surname": re.compile(r"\b(?:surname|last\s+name|family\s+name)\b", re.IGNORECASE),
+    "first": re.compile(
+        r"\b(?:first\s+name|given\s+names?|forenames?)\b", re.IGNORECASE
+    ),
+    "middle": re.compile(
+        r"\b(?:middle\s+names?|other\s+names?)\b", re.IGNORECASE
+    ),
+}
+# Anchored: "name" inside "First Name" or "Company Name" is not a full name.
+_FULL_NAME_LABEL = re.compile(r"^(?:full\s+)?names?\b", re.IGNORECASE)
+
+# Whatever else an ID card labels; the line that announces one ends a name.
+_ID_CARD_LABELS = re.compile(
+    r"\b(?:nin|date\s+of\s+birth|dob|sex|gender|nationality|height|address|"
+    r"date\s+of\s+issue|issue\s+date|expiry|expiry\s+date|blood\s+group|"
+    r"signature|licence|license|class|state|tracking\s+id|document\s+no)\b",
+    re.IGNORECASE,
+)
+
+_TITLES = {
+    "mr", "mrs", "miss", "ms", "dr", "chief", "alhaji", "alhaja", "prof", "engr",
+    "rev", "hon", "barr", "sir", "dame", "mallam", "pastor", "arc",
+}
+_EMPTY_VALUES = {"nil", "none", "n/a", "na", "-"}
+_NAME_WORD = re.compile(r"^[^\W\d_][^\W\d_'.\-]*(?:['.\-][^\W\d_]*)*\.?$")
+
+
+def _read_full_name(
+    lines: Sequence[str], document_type: str | None
+) -> tuple[str | None, float]:
+    """First, middle and last name, in that order, from a labelled ID card.
+
+    Name parts are only read beside their own labels: an ID card carries a
+    headline in capitals that is shaped exactly like a name.
+    """
+    if document_type not in NAME_DOCUMENT_TYPES:
+        return None, 0.0
+
+    surname = _near_name_label(lines, _NAME_PART_LABELS["surname"])
+    first = _near_name_label(lines, _NAME_PART_LABELS["first"])
+    if surname and first:
+        middle = _near_name_label(lines, _NAME_PART_LABELS["middle"])
+        return " ".join(part for part in (first, middle, surname) if part), 0.9
+
+    # A single name line is reported in the order the card prints it.
+    full = _near_name_label(lines, _FULL_NAME_LABEL)
+    return (full, 0.9) if full else (None, 0.0)
+
+
+def _near_name_label(lines: Sequence[str], label: re.Pattern[str]) -> str | None:
+    for index, line in enumerate(lines):
+        match = label.search(line)
+        if not match:
+            continue
+
+        value = _name_value(_until_next_label(line[match.end() :]))
+        if value is not None:
+            return value or None
+
+        for candidate in lines[index + 1 : index + _LOOKAHEAD_LINES + 1]:
+            if _labels_a_name_or_id_field(candidate):
+                break
+            value = _name_value(candidate)
+            if value is not None:
+                return value or None
+
+    return None
+
+
+def _until_next_label(text: str) -> str:
+    """One OCR line can carry two labels: "Surname ADEBAYO First Name JOHN"."""
+    starts = [
+        match.start()
+        for pattern in (_ID_CARD_LABELS, *_NAME_PART_LABELS.values())
+        for match in [pattern.search(text)]
+        if match
+    ]
+    return text[: min(starts)] if starts else text
+
+
+def _labels_a_name_or_id_field(line: str) -> bool:
+    return bool(
+        _FULL_NAME_LABEL.search(line)
+        or _ID_CARD_LABELS.search(line)
+        or any(pattern.search(line) for pattern in _NAME_PART_LABELS.values())
+    )
+
+
+def _name_value(text: str) -> str | None:
+    """The name in text, "" for a printed blank, or None when text holds no name."""
+    # A bilingual label carries its translation after a slash: "Surname/Nom".
+    text = re.sub(r"^\s*/\s*[^\W\d_]+", "", text)
+    text = _collapse(text.strip(" :-|"))
+    if not text:
+        return None
+    if text.lower() in _EMPTY_VALUES:
+        return ""
+
+    words = text.replace(",", " ").split()
+    while words and words[0].lower().rstrip(".") in _TITLES:
+        words.pop(0)
+    if not words or not all(_NAME_WORD.match(word) for word in words):
+        return None
+    name = " ".join(words)
+    return name if len(name.replace(" ", "")) >= 2 else None
 
 
 def _collapse(value: str) -> str:
