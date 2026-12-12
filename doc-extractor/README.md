@@ -40,6 +40,13 @@ re-run years later can be compared with this one. `full_name` is read only from
 an `identification_card` (NIN slip or card, driver's licence), as "First Middle
 Last".
 
+A `vehicle_license` or `proof_of_ownership` also returns `registration_number`
+(spaces and hyphens removed), `vehicle_make`, `vehicle_model`, `owner_name`,
+`chassis_number`, `engine_number`, `vehicle_color` and `expiry_date`
+(`YYYY-MM-DD`, read day first). Each is read beside its own label; a plate with
+no label scores 0.5, and a particular the document does not print is null.
+Other document types do not get these fields.
+
     GET /health
 
 ## Configuration

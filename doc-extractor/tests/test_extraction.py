@@ -250,3 +250,93 @@ class TestSecondPass:
 
     def test_does_not_ask_a_cac_certificate_for_a_name(self):
         assert not self.wants(CAC_LINES, document_type="cac")
+
+
+LICENCE_LINES = [
+    "LAGOS STATE GOVERNMENT",
+    "VEHICLE LICENCE",
+    "Name of Owner: ADEBAYO JOHN OLU",
+    "Owner's Address: 12 Allen Avenue Ikeja",
+    "Make: TOYOTA Model: COROLLA",
+    "Registration No: KJA-123 AB",
+    "Chassis No: JTDBR32E720123456",
+    "Engine No: 1ZZ-4567890",
+    "Colour: SILVER",
+    "Date Issued: 01/02/2024 Expiry Date: 31 Jan 2025",
+]
+
+
+class TestVehicleLicence:
+    def read(self, lines, document_type="vehicle_license"):
+        return {entry.field: entry for entry in extract_fields(lines, document_type)}
+
+    def test_reads_the_particulars_beside_their_labels(self):
+        fields = self.read(LICENCE_LINES)
+
+        assert fields["registration_number"].value == "KJA123AB"
+        assert fields["vehicle_make"].value == "TOYOTA"
+        assert fields["vehicle_model"].value == "COROLLA"
+        assert fields["owner_name"].value == "ADEBAYO JOHN OLU"
+        assert fields["chassis_number"].value == "JTDBR32E720123456"
+        assert fields["engine_number"].value == "1ZZ4567890"
+        assert fields["vehicle_color"].value == "SILVER"
+        assert fields["expiry_date"].value == "2025-01-31"
+        assert fields["owner_name"].confidence == 0.9
+
+    def test_reads_a_certificate_of_ownership_with_values_below_labels(self):
+        fields = self.read(
+            [
+                "CERTIFICATE OF OWNERSHIP",
+                "Owner’s Name",
+                "ARNE LOGISTICS LIMITED",
+                "Make/Model: MERCEDES BENZ ACTROS 2040",
+                "Plate Number",
+                "LSR 456 XY",
+            ],
+            document_type="proof_of_ownership",
+        )
+
+        assert fields["owner_name"].value == "ARNE LOGISTICS LIMITED"
+        assert fields["vehicle_make"].value == "MERCEDES BENZ"
+        assert fields["vehicle_model"].value == "ACTROS 2040"
+        assert fields["registration_number"].value == "LSR456XY"
+
+    def test_does_not_read_the_owner_address_as_the_owner(self):
+        fields = self.read(["Owner's Address: 12 Allen Avenue", "Owner: ADEBAYO JOHN"])
+
+        assert fields["owner_name"].value == "ADEBAYO JOHN"
+
+    def test_scores_an_unlabelled_plate_as_a_guess(self):
+        plate = self.read(["MOTOR VEHICLE LICENCE", "ABC 123 DE"])["registration_number"]
+
+        assert plate.value == "ABC123DE"
+        assert plate.confidence == 0.5
+
+    def test_normalises_day_first_expiry_dates(self):
+        assert self.read(["Expiry Date: 05/03/2026"])["expiry_date"].value == "2026-03-05"
+        assert self.read(["Valid Till: 2026-03-05"])["expiry_date"].value == "2026-03-05"
+        assert self.read(["Expiry Date: 31/02/2026"])["expiry_date"].value is None
+
+    def test_does_not_read_engine_capacity_as_the_engine_number(self):
+        assert self.read(["Engine Capacity: 1800CC"])["engine_number"].value is None
+
+    def test_leaves_unprinted_particulars_blank(self):
+        fields = self.read(["VEHICLE LICENCE", "Registration No: KJA 123 AB"])
+
+        assert fields["chassis_number"].value is None
+        assert fields["chassis_number"].confidence == 0.0
+        assert fields["expiry_date"].value is None
+
+    def test_adds_no_vehicle_fields_to_an_id_card(self):
+        fields = self.read(LICENCE_LINES, document_type="identification_card")
+
+        assert "registration_number" not in fields
+        assert "owner_name" not in fields
+
+    def test_reads_it_twice_when_the_plate_or_owner_is_unread(self):
+        fields = extract_fields(["VEHICLE LICENCE", "Make: TOYOTA"], "vehicle_license")
+
+        assert needs_second_pass(fields, "vehicle_license", lambda _value: 0.99, 0.9)
+        assert not needs_second_pass(
+            extract_fields(LICENCE_LINES, "vehicle_license"), "vehicle_license", lambda _value: 0.99, 0.9
+        )

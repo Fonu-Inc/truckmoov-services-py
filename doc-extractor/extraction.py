@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from typing import Callable, Iterable, Sequence
 
 FIELDS = (
@@ -23,6 +24,20 @@ FIELDS = (
 
 # The only document a person's name is read from.
 NAME_DOCUMENT_TYPES = ("identification_card",)
+
+# A vehicle licence and a certificate of ownership print the same particulars.
+VEHICLE_DOCUMENT_TYPES = ("vehicle_license", "proof_of_ownership")
+
+VEHICLE_FIELDS = (
+    "registration_number",
+    "vehicle_make",
+    "vehicle_model",
+    "owner_name",
+    "chassis_number",
+    "engine_number",
+    "vehicle_color",
+    "expiry_date",
+)
 
 # A label is only trusted when it sits on, or immediately before, the value.
 # Scanning the whole page for a loose number pattern is what produces the
@@ -66,11 +81,14 @@ def extract_fields(
     """Best reading of each field from one OCR pass."""
     cleaned = [_collapse(line) for line in lines if _collapse(line)]
 
-    return [
+    fields = [
         ExtractedField(field, *_read(field, cleaned))
         for field in FIELDS
         if field != "full_name"
     ] + [ExtractedField("full_name", *_read_full_name(cleaned, document_type))]
+    if document_type in VEHICLE_DOCUMENT_TYPES:
+        fields += extract_vehicle_fields(cleaned)
+    return fields
 
 
 def reconcile(
@@ -102,7 +120,11 @@ def reconcile(
 
 
 # A document whose first pass misses one of these is read a second time.
-KEY_FIELDS = {"identification_card": ("full_name", "identification_number")}
+KEY_FIELDS = {
+    "identification_card": ("full_name", "identification_number"),
+    "vehicle_license": ("registration_number", "owner_name"),
+    "proof_of_ownership": ("registration_number", "owner_name"),
+}
 
 
 def needs_second_pass(
@@ -339,6 +361,219 @@ def _name_value(text: str) -> str | None:
     if not words or not all(_NAME_WORD.match(word) for word in words):
         return None
     return " ".join(words)
+
+
+_VEHICLE_LABELS = {
+    "registration_number": (
+        r"(?:vehicle\s+)?(?:registration|reg\.?)\s*(?:number|no\.?|#)"
+        r"|plate\s*(?:number|no\.?)|number\s+plate|licen[cs]e\s+plate(?:\s+(?:number|no\.?))?"
+    ),
+    "vehicle_make": r"(?:vehicle\s+)?make(?:\s+of\s+vehicle)?|manufacturer",
+    "vehicle_model": r"(?:vehicle\s+)?model",
+    "owner_name": r"name\s+of\s+owner|owner['’]?s?\s+name|registered\s+owner|owner|^names?",
+    "chassis_number": r"chassis\s*(?:number|no\.?)?|vehicle\s+identification\s+number|vin",
+    "engine_number": r"engine\s*(?:number|no\.?)",
+    "vehicle_color": r"colou?r",
+    "expiry_date": r"expiry(?:\s+date)?|date\s+of\s+expiry|expires?(?:\s+on)?|valid\s+(?:till|until|to)",
+}
+_VEHICLE_LABEL_PATTERNS = {
+    field: re.compile(r"(?:\b|^)(?:" + label + r")\b", re.IGNORECASE)
+    for field, label in _VEHICLE_LABELS.items()
+}
+# Printed beside the particulars; a line that announces one ends a value.
+_VEHICLE_OTHER_LABELS = re.compile(
+    r"\b(?:address|date\s+of\s+issue|issue\s+date|date\s+issued|issued\s+on|engine\s+capacity|"
+    r"capacity|tyre|year\s+of\s+manufacture|amount|fee|receipt|licen[cs]e\s+no|serial\s+no|"
+    r"category|usage|purpose|state|lga|signature)\b",
+    re.IGNORECASE,
+)
+_MAKE_MODEL_LABEL = re.compile(r"\bmake\s*(?:/|&|and)\s*model\b", re.IGNORECASE)
+_MULTI_WORD_MAKES = (
+    "MERCEDES BENZ", "MERCEDES-BENZ", "LAND ROVER", "ROLLS ROYCE", "ALFA ROMEO",
+    "ASTON MARTIN", "GREAT WALL", "MAN DIESEL", "INNOSON IVM",
+)
+_PLATE_PATTERN = re.compile(r"\b([A-Z]{2,3})[\s\-]?(\d{2,4})[\s\-]?([A-Z]{1,3})\b")
+_ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_MONTHS = {
+    name: index
+    for index, names in enumerate(
+        (("jan", "january"), ("feb", "february"), ("mar", "march"), ("apr", "april"),
+         ("may",), ("jun", "june"), ("jul", "july"), ("aug", "august"),
+         ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"), ("dec", "december")),
+        start=1,
+    )
+    for name in names
+}
+
+
+def extract_vehicle_fields(lines: Sequence[str]) -> list[ExtractedField]:
+    """The particulars a vehicle licence or certificate of ownership prints, each beside its label."""
+    values: dict[str, str | None] = {field: None for field in VEHICLE_FIELDS}
+    combined = _near_vehicle_label(lines, "make_model", _MAKE_MODEL_LABEL, _read_vehicle_text)
+    if combined:
+        values["vehicle_make"], values["vehicle_model"] = _split_make_model(combined)
+
+    for field in VEHICLE_FIELDS:
+        if values[field] is None:
+            values[field] = _near_vehicle_label(
+                lines, field, _VEHICLE_LABEL_PATTERNS[field], _VEHICLE_READERS[field]
+            )
+
+    readings = [
+        ExtractedField(field, values[field], 0.9 if values[field] else 0.0)
+        for field in VEHICLE_FIELDS
+    ]
+    if values["registration_number"] is None:
+        plate = next(filter(None, (_read_plate_shape(line) for line in lines)), None)
+        if plate:
+            readings[0] = ExtractedField("registration_number", plate, 0.5)
+    return readings
+
+
+def _near_vehicle_label(
+    lines: Sequence[str],
+    field: str,
+    label: re.Pattern[str],
+    reader: Callable[[str], str | None],
+) -> str | None:
+    for index, line in enumerate(lines):
+        match = label.search(line)
+        if not match or _is_a_longer_label(line, match, field):
+            continue
+        tail = _until_next_vehicle_label(line[match.end() :], field)
+        value = reader(tail.strip(" :-|."))
+        if value:
+            return value
+        if tail.strip(" :-|."):
+            continue
+        for candidate in lines[index + 1 : index + _LOOKAHEAD_LINES + 1]:
+            if _labels_a_vehicle_field(candidate):
+                break
+            value = reader(candidate)
+            if value:
+                return value
+    return None
+
+
+def _is_a_longer_label(line: str, match: re.Match[str], field: str) -> bool:
+    """"Model" inside "Make/Model", or "owner" inside "Owner's Address", is another label."""
+    if field in ("vehicle_make", "vehicle_model") and _MAKE_MODEL_LABEL.search(line):
+        return True
+    if field == "owner_name" and re.match(r"['’]?s?\s+address", line[match.end() :], re.IGNORECASE):
+        return True
+    return False
+
+
+def _until_next_vehicle_label(text: str, field: str) -> str:
+    starts = [
+        match.start()
+        for other, pattern in _VEHICLE_LABEL_PATTERNS.items()
+        if other != field
+        for match in [pattern.search(text)]
+        if match and match.start() > 0
+    ]
+    other = _VEHICLE_OTHER_LABELS.search(text)
+    if other and other.start() > 0:
+        starts.append(other.start())
+    return text[: min(starts)] if starts else text
+
+
+def _labels_a_vehicle_field(line: str) -> bool:
+    return bool(
+        _VEHICLE_OTHER_LABELS.search(line)
+        or _MAKE_MODEL_LABEL.search(line)
+        or any(pattern.search(line) for pattern in _VEHICLE_LABEL_PATTERNS.values())
+    )
+
+
+def _split_make_model(value: str) -> tuple[str, str | None]:
+    upper = value.upper()
+    for make in _MULTI_WORD_MAKES:
+        if upper.startswith(make):
+            rest = value[len(make) :].strip(" /-")
+            return value[: len(make)], rest or None
+    first, _, rest = value.partition(" ")
+    return first, rest.strip(" /-") or None
+
+
+def _read_vehicle_text(text: str) -> str | None:
+    value = _collapse(text.strip(" :-|"))
+    if len(value) < 2 or value.lower() in _EMPTY_VALUES or value.endswith(":"):
+        return None
+    return value
+
+
+def _read_owner(text: str) -> str | None:
+    value = _read_vehicle_text(text)
+    if value is None or not re.search(r"[^\W\d_]{2}", value):
+        return None
+    words = [word for word in value.replace(",", " ").split() if word]
+    while words and words[0].lower().rstrip(".") in _TITLES:
+        words.pop(0)
+    return " ".join(words) or None
+
+
+def _read_plate(text: str) -> str | None:
+    shaped = _read_plate_shape(text.upper())
+    if shaped:
+        return shaped
+    match = re.match(r"\s*([A-Z0-9]+(?:[\s\-][A-Z0-9]+){0,2})", text.upper())
+    plate = re.sub(r"[\s\-]", "", match.group(1)) if match else ""
+    if 5 <= len(plate) <= 10 and re.search(r"\d", plate) and re.search(r"[A-Z]", plate):
+        return plate
+    return None
+
+
+def _read_plate_shape(text: str) -> str | None:
+    match = _PLATE_PATTERN.search(text)
+    return "".join(match.groups()) if match else None
+
+
+def _read_serial(text: str) -> str | None:
+    match = re.match(r"\s*([A-Z0-9][A-Z0-9\-]{4,24})\b", text.upper())
+    serial = match.group(1).replace("-", "") if match else ""
+    return serial if 5 <= len(serial) <= 20 and re.search(r"\d", serial) else None
+
+
+def _read_color(text: str) -> str | None:
+    value = _read_vehicle_text(text)
+    if value is None or not re.fullmatch(r"[^\W\d_]+(?:[\s/\-][^\W\d_]+){0,2}", value):
+        return None
+    return value
+
+
+def _read_expiry(text: str) -> str | None:
+    iso = _ISO_DATE.search(text)
+    if iso:
+        return _iso(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+    match = _DATE_PATTERN.search(text)
+    if not match:
+        return None
+    day, month, year = re.split(r"[/\-\s]", match.group(1))
+    month_number = int(month) if month.isdigit() else _MONTHS.get(month.lower())
+    if month_number is None:
+        return None
+    year_number = int(year) + (2000 if len(year) == 2 else 0)
+    return _iso(year_number, month_number, int(day))
+
+
+def _iso(year: int, month: int, day: int) -> str | None:
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+_VEHICLE_READERS: dict[str, Callable[[str], str | None]] = {
+    "registration_number": _read_plate,
+    "vehicle_make": _read_vehicle_text,
+    "vehicle_model": _read_vehicle_text,
+    "owner_name": _read_owner,
+    "chassis_number": _read_serial,
+    "engine_number": _read_serial,
+    "vehicle_color": _read_color,
+    "expiry_date": _read_expiry,
+}
 
 
 def _collapse(value: str) -> str:
