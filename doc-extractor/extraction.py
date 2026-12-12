@@ -247,15 +247,20 @@ def _read_full_name(
     if document_type not in NAME_DOCUMENT_TYPES:
         return None, 0.0
 
-    surname = _near_name_label(lines, _NAME_PART_LABELS["surname"])
-    first = _near_name_label(lines, _NAME_PART_LABELS["first"])
+    surname = _at_least_two(_near_name_label(lines, _NAME_PART_LABELS["surname"]))
+    first = _at_least_two(_near_name_label(lines, _NAME_PART_LABELS["first"]))
     if surname and first:
         middle = _near_name_label(lines, _NAME_PART_LABELS["middle"])
         return " ".join(part for part in (first, middle, surname) if part), 0.9
 
     # A single name line is reported in the order the card prints it.
-    full = _near_name_label(lines, _FULL_NAME_LABEL)
+    full = _at_least_two(_near_name_label(lines, _FULL_NAME_LABEL))
     return (full, 0.9) if full else (None, 0.0)
+
+
+def _at_least_two(name: str | None) -> str | None:
+    """A middle initial stands alone; a surname, first name or full name does not."""
+    return name if name and len(name.replace(" ", "")) >= 2 else None
 
 
 def _near_name_label(lines: Sequence[str], label: re.Pattern[str]) -> str | None:
@@ -314,8 +319,7 @@ def _name_value(text: str) -> str | None:
         words.pop(0)
     if not words or not all(_NAME_WORD.match(word) for word in words):
         return None
-    name = " ".join(words)
-    return name if len(name.replace(" ", "")) >= 2 else None
+    return " ".join(words)
 
 
 def _collapse(value: str) -> str:

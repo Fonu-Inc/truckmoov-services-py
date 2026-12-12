@@ -129,7 +129,7 @@ class ServiceTokenVerifier:
         self._keys: dict[str, tuple[int, int]] = {}
         self._issuer = ""
         self._namespace = ""
-        self._fetched_at = 0.0
+        self._fetched_at = float("-inf")
         self._lock = threading.Lock()
 
     def verify(self, token: str | None) -> str | None:
