@@ -38,7 +38,9 @@ failing after a rebuild, so the probes restart a broken pod.
 Returns the fields with a confidence each, plus the engine and version, so a
 re-run years later can be compared with this one. `full_name` is read only from
 an `identification_card` (NIN slip or card, driver's licence), as "First Middle
-Last".
+Last". An ID card also returns `surname`, `first_name` and `middle_name`, each
+read only beside its own label; `middle_name` is null with confidence 0.9 when
+its label is printed empty and 0 when the card has no middle name label.
 
 A `vehicle_license` or `proof_of_ownership` also returns `registration_number`
 (spaces and hyphens removed), `vehicle_make`, `vehicle_model`, `owner_name`,

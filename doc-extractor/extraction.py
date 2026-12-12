@@ -22,6 +22,8 @@ FIELDS = (
     "full_name",
 )
 
+NAME_PART_FIELDS = ("surname", "first_name", "middle_name")
+
 # The only document a person's name is read from.
 NAME_DOCUMENT_TYPES = ("identification_card",)
 
@@ -86,6 +88,8 @@ def extract_fields(
         for field in FIELDS
         if field != "full_name"
     ] + [ExtractedField("full_name", *_read_full_name(cleaned, document_type))]
+    if document_type in NAME_DOCUMENT_TYPES:
+        fields += _read_name_parts(cleaned)
     if document_type in VEHICLE_DOCUMENT_TYPES:
         fields += extract_vehicle_fields(cleaned)
     return fields
@@ -111,7 +115,10 @@ def reconcile(
                 ExtractedField(entry.field, entry.value, min(entry.confidence, other.confidence))
             )
         elif entry.value is None and (other is None or other.value is None):
-            reconciled.append(ExtractedField(entry.field, None, 0.0))
+            agreed_empty = other is not None and entry.confidence > 0 and other.confidence > 0
+            reconciled.append(
+                ExtractedField(entry.field, None, min(entry.confidence, other.confidence) if agreed_empty else 0.0)
+            )
         else:
             value = entry.value if entry.value is not None else other.value
             reconciled.append(ExtractedField(entry.field, value, 0.0))
@@ -297,6 +304,25 @@ def _read_full_name(
     # A single name line is reported in the order the card prints it.
     full = _at_least_two(_near_name_label(lines, _FULL_NAME_LABEL))
     return (full, 0.9) if full else (None, 0.0)
+
+
+def _read_name_parts(lines: Sequence[str]) -> list[ExtractedField]:
+    """Surname, first and middle name, each only from beside its own label.
+
+    A middle name reads as None with full confidence when its label is printed
+    empty (NIL), and with no confidence when the card has no middle name label.
+    """
+    surname = _at_least_two(_near_name_label(lines, _NAME_PART_LABELS["surname"]))
+    first = _at_least_two(_near_name_label(lines, _NAME_PART_LABELS["first"]))
+    if not (surname and first):
+        return [ExtractedField(name, None, 0.0) for name in NAME_PART_FIELDS]
+    middle = _near_name_label(lines, _NAME_PART_LABELS["middle"])
+    middle_labelled = any(_NAME_PART_LABELS["middle"].search(line) for line in lines)
+    return [
+        ExtractedField("surname", surname, 0.9),
+        ExtractedField("first_name", first, 0.9),
+        ExtractedField("middle_name", middle, 0.9 if middle or middle_labelled else 0.0),
+    ]
 
 
 def _at_least_two(name: str | None) -> str | None:

@@ -340,3 +340,25 @@ class TestVehicleLicence:
         assert not needs_second_pass(
             extract_fields(LICENCE_LINES, "vehicle_license"), "vehicle_license", lambda _value: 0.99, 0.9
         )
+
+
+class TestNameParts:
+    def parts(self, lines, document_type="identification_card"):
+        found = extract_fields(lines, document_type)
+        return {f.field: (f.value, f.confidence) for f in found if f.field in ("surname", "first_name", "middle_name")}
+
+    def test_reads_each_part_beside_its_label(self):
+        parts = self.parts(["Surname: AKAAHA", "First Name: VICTOR", "Middle Name: CHUKWUNWEIKE"])
+        assert parts == {"surname": ("AKAAHA", 0.9), "first_name": ("VICTOR", 0.9), "middle_name": ("CHUKWUNWEIKE", 0.9)}
+
+    def test_an_empty_middle_label_is_a_confident_none(self):
+        assert self.parts(["Surname: BELLO", "First Name: AMINA", "Middle Name: NIL"])["middle_name"] == (None, 0.9)
+
+    def test_no_middle_label_is_unknown(self):
+        assert self.parts(["Surname: BELLO", "First Name: AMINA"])["middle_name"] == (None, 0.0)
+
+    def test_a_single_name_line_gives_no_parts(self):
+        assert all(c == 0.0 for _, c in self.parts(["Name: AMINA BELLO"]).values())
+
+    def test_other_documents_carry_no_parts(self):
+        assert self.parts(["Surname: BELLO", "First Name: AMINA"], "cac_certificate") == {}
