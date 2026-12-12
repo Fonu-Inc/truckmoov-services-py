@@ -59,7 +59,8 @@ Other document types do not get these fields.
 | `ALLOWED_CALLERS` | auth | Service accounts in this namespace that may call |
 | `SERVICE_AUTH_DEV_SECRET` | — | Signs dev tokens outside the cluster only. Outside the cluster without it the service will not start. |
 | `AUTH_OPTIONAL` | false | Explicit opt-out, for local runs only |
-| `MAX_PAGES` | 5 | Pages read per document |
+| `MAX_PAGES` | 5 | Pages read per document; vehicle licences read 1 and ID cards 2 |
+| `QUEUE_WAIT_SECONDS` | 12 | How long a request waits for the reader before a 503 |
 | `MAX_DOCUMENT_BYTES` | 10485760 | Largest document accepted |
 | `MAX_PAGE_PIXELS` | 50000000 | Largest page, in pixels, after rendering |
 | `PDF_RENDER_SCALE` | 2.0 | ~144 DPI, then capped by `MAX_IMAGE_SIDE` |

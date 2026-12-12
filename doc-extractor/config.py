@@ -9,6 +9,10 @@ OCR_LANGUAGE: str = os.getenv("OCR_LANGUAGE", "en")
 # Beyond this a document is an upload mistake, not a certificate. Rendering
 # every page of a long PDF is also the easy way to exhaust the box.
 MAX_PAGES: int = int(os.getenv("MAX_PAGES", "5"))
+# A licence is one page and an ID card two sides; reading past that only adds time.
+MAX_PAGES_BY_TYPE: dict[str, int] = {"vehicle_license": 1, "identification_card": 2}
+# Under the 15 s the API waits, so a request it has given up on is dropped, not read.
+QUEUE_WAIT_SECONDS: float = float(os.getenv("QUEUE_WAIT_SECONDS", "12"))
 MAX_DOCUMENT_BYTES: int = int(os.getenv("MAX_DOCUMENT_BYTES", str(10 * 1024 * 1024)))
 # A small compressed file can still decode to gigabytes; this caps one page.
 MAX_PAGE_PIXELS: int = int(os.getenv("MAX_PAGE_PIXELS", str(50_000_000)))

@@ -117,7 +117,12 @@ class Handler(BaseHTTPRequestHandler):
                 config.SECOND_PASS_BELOW,
             )
 
-        first, second = read_document(content, payload["mimeType"], wants_second_pass)
+        first, second = read_document(
+            content,
+            payload["mimeType"],
+            wants_second_pass,
+            config.MAX_PAGES_BY_TYPE.get(document_type, config.MAX_PAGES),
+        )
         fields = extract_fields(first.lines, document_type)
         metrics.SECOND_PASS_TOTAL.labels(ran=str(second is not None).lower()).inc()
         if second is not None:

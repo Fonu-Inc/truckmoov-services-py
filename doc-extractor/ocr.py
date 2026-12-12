@@ -189,11 +189,17 @@ WORKER = OcrWorker()
 
 
 def read_document(
-    content: bytes, mime_type: str, wants_second_pass: Callable[[OcrPass], bool]
+    content: bytes,
+    mime_type: str,
+    wants_second_pass: Callable[[OcrPass], bool],
+    max_pages: int,
 ) -> tuple[OcrPass, OcrPass | None]:
     """Reads the document, and again over a harsher rendering when asked to."""
-    with _LOCK:
-        pages = _render_pages(content, mime_type)[: config.MAX_PAGES]
+    # Past this the caller has given up, so reading it would only delay the requests behind it.
+    if not _LOCK.acquire(timeout=config.QUEUE_WAIT_SECONDS):
+        raise EngineUnavailableError("The reader is busy")
+    try:
+        pages = _render_pages(content, mime_type, max_pages)
         if not pages:
             raise UnsupportedDocumentError("The document has no readable pages")
 
@@ -201,6 +207,8 @@ def read_document(
         if not wants_second_pass(first):
             return first, None
         return first, _read_pages(pages, binarised=True)
+    finally:
+        _LOCK.release()
 
 
 def _read_pages(pages: Sequence[Image], binarised: bool) -> OcrPass:
@@ -236,9 +244,9 @@ def _binarise(page: Image, threshold: int) -> Image:
     return page.convert("L").point(lambda value: 255 if value > threshold else 0, mode="1").convert("RGB")
 
 
-def _render_pages(content: bytes, mime_type: str) -> list[Image]:
+def _render_pages(content: bytes, mime_type: str, max_pages: int) -> list[Image]:
     if mime_type == "application/pdf":
-        return _render_pdf(content)
+        return _render_pdf(content, max_pages)
 
     if mime_type in ("image/png", "image/jpeg"):
         return [_render_image(content)]
@@ -260,7 +268,7 @@ def _render_image(content: bytes) -> Image:
         raise UnsupportedDocumentError("The image cannot be read") from error
 
 
-def _render_pdf(content: bytes) -> list[Image]:
+def _render_pdf(content: bytes, max_pages: int) -> list[Image]:
     import pypdfium2
 
     try:
@@ -271,7 +279,7 @@ def _render_pdf(content: bytes) -> list[Image]:
     try:
         return [
             _render_pdf_page(document[index])
-            for index in range(min(len(document), config.MAX_PAGES))
+            for index in range(min(len(document), max_pages))
         ]
     except pypdfium2.PdfiumError as error:
         raise UnsupportedDocumentError("The PDF cannot be read") from error
