@@ -67,16 +67,32 @@ class OcrPass:
 def _build_engine():
     """Loads the models and runs one tiny read, so no request pays for either."""
     import numpy as np
+    from paddle import inference
     from paddleocr import PaddleOCR
 
-    engine = PaddleOCR(
-        use_angle_cls=False,
-        lang=config.OCR_LANGUAGE,
-        # PaddleOCR applies cpu_threads only alongside oneDNN, which arm builds lack.
-        enable_mkldnn=config.OCR_ENABLE_MKLDNN and _has_onednn(),
-        cpu_threads=config.OCR_CPU_THREADS,
-        show_log=False,
-    )
+    create_predictor = inference.create_predictor
+    if _has_onednn() and not config.OCR_ENABLE_MKLDNN:
+        # Paddle 3 turns oneDNN on by default and PaddleOCR never turns it off.
+        # Its per-shape cache grows with every new line width until the pod is killed.
+        def without_onednn(predictor_config):
+            predictor_config.disable_mkldnn()
+            predictor_config.set_cpu_math_library_num_threads(config.OCR_CPU_THREADS)
+            return create_predictor(predictor_config)
+
+        inference.create_predictor = without_onednn
+    try:
+        engine = PaddleOCR(
+            use_angle_cls=False,
+            lang=config.OCR_LANGUAGE,
+            # PaddleOCR applies cpu_threads only alongside oneDNN, which arm builds lack.
+            enable_mkldnn=config.OCR_ENABLE_MKLDNN and _has_onednn(),
+            cpu_threads=config.OCR_CPU_THREADS,
+            # Lines are padded to the widest in a batch; one wide line already costs ~1 GB.
+            rec_batch_num=1,
+            show_log=False,
+        )
+    finally:
+        inference.create_predictor = create_predictor
     engine.ocr(np.full((64, 256, 3), 255, dtype=np.uint8), cls=False)
     return engine
 

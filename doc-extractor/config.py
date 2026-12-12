@@ -45,4 +45,4 @@ ALLOWED_CALLERS: frozenset[str] = frozenset(
 SERVICE_AUTH_DEV_SECRET: str = os.getenv("SERVICE_AUTH_DEV_SECRET", "")
 AUTH_OPTIONAL: bool = _env_bool("AUTH_OPTIONAL", False)
 
-OCR_ENABLE_MKLDNN: bool = _env_bool("OCR_ENABLE_MKLDNN", True)
+OCR_ENABLE_MKLDNN: bool = _env_bool("OCR_ENABLE_MKLDNN", False)
