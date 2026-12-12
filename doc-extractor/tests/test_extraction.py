@@ -171,6 +171,10 @@ class TestFullName:
     def test_drops_titles(self):
         assert full_name(["Surname: BELLO", "First Name: MRS. AMINA"]).value == "AMINA BELLO"
 
+    def test_drops_stray_full_stops_so_both_passes_agree(self):
+        assert full_name(["Surname: ADEBAYO", "First Name: JOHN", "Middle Name: O."]).value == "JOHN O ADEBAYO"
+        assert full_name(["Surname: ADEBAYO.", "First Name: JOHN"]).value == "JOHN ADEBAYO"
+
     def test_splits_two_labels_on_one_line(self):
         assert full_name(["Surname ADEBAYO First Name JOHN"]).value == "JOHN ADEBAYO"
 

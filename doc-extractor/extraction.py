@@ -307,8 +307,10 @@ def _name_value(text: str) -> str | None:
     if text.lower() in _EMPTY_VALUES:
         return ""
 
-    words = text.replace(",", " ").split()
-    while words and words[0].lower().rstrip(".") in _TITLES:
+    # A stray full stop is the commonest difference between the two passes.
+    words = [word.rstrip(".") for word in text.replace(",", " ").split()]
+    words = [word for word in words if word]
+    while words and words[0].lower() in _TITLES:
         words.pop(0)
     if not words or not all(_NAME_WORD.match(word) for word in words):
         return None
