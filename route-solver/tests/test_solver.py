@@ -186,6 +186,24 @@ def test_does_not_count_a_return_to_the_driver_start():
     assert result.total_duration == 3100
 
 
+def test_long_route_without_a_shift_is_not_capped():
+    # Lagos to Abuja is roughly 11 hours of driving.
+    matrix = [[0, 1200, 40000], [1200, 0, 39000], [40000, 39000, 0]]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    result = solve_pdp(_flat(matrix), 3, jobs)
+
+    assert result.status == SolveStatus.SUCCESS
+    assert result.total_duration == 40200
+
+
+def test_shift_still_caps_the_route():
+    matrix = [[0, 1200, 40000], [1200, 0, 39000], [40000, 39000, 0]]
+    jobs = [Job(id="j1", pickup_index=1, delivery_index=2)]
+    result = solve_pdp(_flat(matrix), 3, jobs, max_route_duration=8 * 3600, time_limit_seconds=1)
+
+    assert result.status != SolveStatus.SUCCESS
+
+
 def test_keeps_in_between_stops_between_the_job_pickup_and_delivery():
     # Minutes between depot, Lagos(1), Ibadan(2), Ogbomosho(3), Ilorin(4), Lokoja(5), Ore(6), Abuja(7).
     # Ore is closest to the depot, so without precedences it would be visited before Lagos.

@@ -3,8 +3,6 @@ from enum import Enum
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
-DEFAULT_MAX_DURATION = 8 * 3600
-
 
 class SolveStatus(Enum):
     SUCCESS = "SUCCESS"
@@ -128,7 +126,7 @@ def solve_pdp(
         return SolveResult(status=SolveStatus.SUCCESS)
 
     matrix = _reshape_matrix(duration_matrix, matrix_size)
-    horizon = max_route_duration if max_route_duration > 0 else DEFAULT_MAX_DURATION
+    horizon = max_route_duration if max_route_duration > 0 else _unbounded_horizon(matrix)
 
     manager = pywrapcp.RoutingIndexManager(matrix_size, 1, 0)
     routing = pywrapcp.RoutingModel(manager)
@@ -179,6 +177,11 @@ def solve_pdp(
 def _reshape_matrix(flat: list[int], n: int) -> list[list[int]]:
     # Column 0 zeroed: the route ends at the last stop, not back at the driver's start.
     return [[0] + flat[i * n + 1 : (i + 1) * n] for i in range(n)]
+
+
+def _unbounded_horizon(matrix: list[list[int]]) -> int:
+    # Each node is left at most once, so no route can take longer than the sum of each row's longest arc.
+    return max(1, sum(max(row) for row in matrix))
 
 
 def _register_demand_vector(routing: pywrapcp.RoutingModel, jobs: list[Job], matrix_size: int) -> int:
