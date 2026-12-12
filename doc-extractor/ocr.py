@@ -1,31 +1,35 @@
-"""PaddleOCR, rendered documents, and the two passes the reconciler needs.
+"""PaddleOCR, rendered documents, and the passes the reconciler needs.
 
 PaddleOCR is deterministic for a given image, so running it twice over the same
 bytes proves nothing. The second pass is over a differently preprocessed
 rendering of the same page, which is what makes a disagreement mean the read
 was marginal rather than that the engine is random.
+
+Every Paddle call runs on one long-lived worker thread: the predictor carries
+oneDNN state bound to the thread that created it, and reusing it from another
+thread fails with "could not execute a primitive".
 """
 
 from __future__ import annotations
 
 import io
 import logging
+import queue
 import threading
+from concurrent.futures import Future
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import config
 
 if TYPE_CHECKING:
     from PIL.Image import Image
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("doc-extractor.ocr")
 
 ENGINE = "paddleocr"
 
-# The Paddle predictor is not safe across threads, and one document at a time
-# keeps rendered pages from piling up in memory.
+# One document at a time keeps rendered pages from piling up in memory.
 _LOCK = threading.Lock()
 
 
@@ -33,26 +37,54 @@ class UnsupportedDocumentError(Exception):
     """The upload is not something this service can render into pages."""
 
 
+class EngineUnavailableError(Exception):
+    """The OCR engine is still warming up or has stopped working."""
+
+
 @dataclass(frozen=True)
 class OcrPass:
     """One reading of a document, as text lines in reading order."""
 
     lines: list[str]
-    mean_confidence: float
+    confidences: list[float]
+
+    @property
+    def mean_confidence(self) -> float:
+        return sum(self.confidences) / len(self.confidences) if self.confidences else 0.0
+
+    def confidence_of(self, value: str) -> float:
+        """The engine's confidence in the lines a value was read from."""
+        words = {word.lower() for word in value.split()}
+        matched = [
+            confidence
+            for line, confidence in zip(self.lines, self.confidences)
+            if words & {word.lower().strip(".,:") for word in line.split()}
+            or value.lower() in line.lower()
+        ]
+        return min(matched) if matched else self.mean_confidence
 
 
-@lru_cache(maxsize=1)
-def _reader():
-    # Imported lazily and cached: loading the models costs seconds and hundreds
-    # of megabytes, so it happens once per process and never at import time,
-    # which would make the unit tests need the models.
+def _build_engine():
+    """Loads the models and runs one tiny read, so no request pays for either."""
+    import numpy as np
     from paddleocr import PaddleOCR
 
-    return PaddleOCR(
-        use_angle_cls=True,
+    engine = PaddleOCR(
+        use_angle_cls=False,
         lang=config.OCR_LANGUAGE,
+        # PaddleOCR applies cpu_threads only alongside oneDNN, which arm builds lack.
+        enable_mkldnn=config.OCR_ENABLE_MKLDNN and _has_onednn(),
+        cpu_threads=config.OCR_CPU_THREADS,
         show_log=False,
     )
+    engine.ocr(np.full((64, 256, 3), 255, dtype=np.uint8), cls=False)
+    return engine
+
+
+def _has_onednn() -> bool:
+    from paddle import inference
+
+    return hasattr(inference.Config, "set_mkldnn_cache_capacity")
 
 
 def engine_version() -> str:
@@ -64,39 +96,119 @@ def engine_version() -> str:
         return "unavailable"
 
 
-def read_document(content: bytes, mime_type: str) -> tuple[OcrPass, OcrPass]:
-    """Reads the document twice, the second time over a harsher rendering."""
+class OcrWorker:
+    """Owns the engine and runs every inference on its own thread."""
+
+    def __init__(self, build: Callable[[], object] = _build_engine) -> None:
+        self._build = build
+        self._engine = None
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._failures = 0
+
+    @property
+    def ready(self) -> bool:
+        return self._ready.is_set()
+
+    @property
+    def healthy(self) -> bool:
+        return self._failures < config.OCR_MAX_ENGINE_FAILURES
+
+    def wait_until_ready(self, timeout: float | None = None) -> bool:
+        return self._ready.wait(timeout)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="ocr-worker", daemon=True)
+        self._thread.start()
+
+    def run(self, task: Callable[[object], object]):
+        """Runs task(engine) on the worker thread and returns its result."""
+        if not self.ready:
+            raise EngineUnavailableError("The OCR engine is not ready")
+        future: Future = Future()
+        self._jobs.put((task, future))
+        return future.result()
+
+    def _run(self) -> None:
+        try:
+            self._load()
+        except Exception as error:  # noqa: BLE001 - reported through health
+            self._failures = config.OCR_MAX_ENGINE_FAILURES
+            logger.error(f"ocr_engine_load_failed:{error}")
+            return
+        self._ready.set()
+
+        while True:
+            task, future = self._jobs.get()
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(self._attempt(task))
+            except Exception as error:  # noqa: BLE001 - handed to the caller
+                future.set_exception(error)
+
+    def _load(self) -> None:
+        self._engine = self._build()
+        logger.info("ocr_engine_ready")
+
+    def _attempt(self, task):
+        try:
+            result = task(self._engine)
+        except Exception as error:  # noqa: BLE001 - retried once on a fresh engine
+            logger.error(f"ocr_inference_failed:{error}; rebuilding the engine")
+            try:
+                self._load()
+                result = task(self._engine)
+            except Exception:
+                self._failures += 1
+                if not self.healthy:
+                    logger.error("ocr_engine_broken: reporting unhealthy")
+                raise
+        self._failures = 0
+        return result
+
+
+WORKER = OcrWorker()
+
+
+def read_document(
+    content: bytes, mime_type: str, wants_second_pass: Callable[[OcrPass], bool]
+) -> tuple[OcrPass, OcrPass | None]:
+    """Reads the document, and again over a harsher rendering when asked to."""
     with _LOCK:
-        pages = _render_pages(content, mime_type)
+        pages = _render_pages(content, mime_type)[: config.MAX_PAGES]
         if not pages:
             raise UnsupportedDocumentError("The document has no readable pages")
 
-        return _read_pages(pages, threshold=None), _read_pages(
-            pages, threshold=config.BINARISE_THRESHOLD
-        )
+        first = _read_pages(pages, binarised=False)
+        if not wants_second_pass(first):
+            return first, None
+        return first, _read_pages(pages, binarised=True)
 
 
-def _read_pages(pages: Sequence[Image], threshold: int | None) -> OcrPass:
+def _read_pages(pages: Sequence[Image], binarised: bool) -> OcrPass:
     import numpy as np
 
-    lines: list[str] = []
-    confidences: list[float] = []
+    images = [
+        np.array(_binarise(page, config.BINARISE_THRESHOLD) if binarised else page)
+        for page in pages
+    ]
 
-    for page in pages[: config.MAX_PAGES]:
-        prepared = _binarise(page, threshold) if threshold is not None else page
-        result = _reader().ocr(np.array(prepared), cls=True)
+    def task(engine) -> OcrPass:
+        lines: list[str] = []
+        confidences: list[float] = []
+        for image in images:
+            for block in engine.ocr(image, cls=False) or []:
+                for entry in block or []:
+                    text, confidence = entry[1]
+                    text = text.strip()
+                    if text:
+                        lines.append(text)
+                        confidences.append(float(confidence))
+        return OcrPass(lines=lines, confidences=confidences)
 
-        for block in result or []:
-            for entry in block or []:
-                text, confidence = entry[1]
-                text = text.strip()
-                if not text:
-                    continue
-                lines.append(text)
-                confidences.append(float(confidence))
-
-    mean = sum(confidences) / len(confidences) if confidences else 0.0
-    return OcrPass(lines=lines, mean_confidence=mean)
+    return WORKER.run(task)
 
 
 def _binarise(page: Image, threshold: int) -> Image:
@@ -119,13 +231,15 @@ def _render_pages(content: bytes, mime_type: str) -> list[Image]:
 
 
 def _render_image(content: bytes) -> Image:
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     try:
         # Opening reads only the header, so the size is checked before decoding.
         image = Image.open(io.BytesIO(content))
         _check_pixels(image.width, image.height)
-        return image.convert("RGB")
+        # A phone photo carries its rotation in EXIF and the engine reads upright text only.
+        image.draft("RGB", _fit(image.width, image.height))
+        return _downscale(ImageOps.exif_transpose(image).convert("RGB"))
     except (Image.DecompressionBombError, OSError) as error:
         raise UnsupportedDocumentError("The image cannot be read") from error
 
@@ -152,7 +266,20 @@ def _render_pdf(content: bytes) -> list[Image]:
 def _render_pdf_page(page) -> Image:
     width, height = page.get_size()
     _check_pixels(width * config.PDF_RENDER_SCALE, height * config.PDF_RENDER_SCALE)
-    return page.render(scale=config.PDF_RENDER_SCALE).to_pil().convert("RGB")
+    return _downscale(page.render(scale=config.PDF_RENDER_SCALE).to_pil().convert("RGB"))
+
+
+def _fit(width: int, height: int) -> tuple[int, int]:
+    scale = min(1.0, config.MAX_IMAGE_SIDE / max(width, height, 1))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _downscale(image: Image) -> Image:
+    """Past this size the engine reads no better, only slower."""
+    from PIL import Image as PilImage
+
+    size = _fit(image.width, image.height)
+    return image if size == image.size else image.resize(size, PilImage.LANCZOS)
 
 
 def _check_pixels(width: float, height: float) -> None:

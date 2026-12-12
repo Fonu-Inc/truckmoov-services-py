@@ -17,10 +17,16 @@ and the design accounts for that rather than hoping otherwise.
 
 ## Reading a document twice
 
-One pass reports a confidence the engine invented about itself. This service
-reads every document twice — once as rendered, once flattened to black and
-white — and a field the two passes read differently scores zero. That is what
-keeps a marginal read out of a decision.
+One pass reports a confidence the engine invented about itself. When the first
+pass leaves a key field unread (an ID card's name or NIN) or reads any field
+from a line the engine was unsure of, the service reads the document again,
+flattened to black and white, and a field the two passes read differently
+scores zero. That is what keeps a marginal read out of a decision; a clean
+read skips the second pass and answers in a few seconds.
+
+All inference runs on one worker thread that loads and warms the models at
+startup. `/health` reports 503 until the engine is warm, and again if it keeps
+failing after a rebuild, so the probes restart a broken pod.
 
 ## API
 
@@ -47,5 +53,10 @@ Last".
 | `MAX_PAGES` | 5 | Pages read per document |
 | `MAX_DOCUMENT_BYTES` | 10485760 | Largest document accepted |
 | `MAX_PAGE_PIXELS` | 50000000 | Largest page, in pixels, after rendering |
-| `PDF_RENDER_SCALE` | 2.8 | ~200 DPI; below this small print stops resolving |
+| `PDF_RENDER_SCALE` | 2.0 | ~144 DPI, then capped by `MAX_IMAGE_SIDE` |
+| `MAX_IMAGE_SIDE` | 1600 | Longest side, in pixels, a page is read at |
 | `BINARISE_THRESHOLD` | 160 | Exposure the second pass flattens to |
+| `SECOND_PASS_BELOW` | 0.9 | Line confidence under which the second pass runs |
+| `OCR_CPU_THREADS` | 2 | Inference threads |
+| `OCR_ENABLE_MKLDNN` | true | oneDNN acceleration on CPU |
+| `OCR_MAX_ENGINE_FAILURES` | 2 | Failed reads, after a rebuild each, before `/health` reports unhealthy |

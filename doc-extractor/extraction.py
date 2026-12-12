@@ -101,6 +101,25 @@ def reconcile(
     return reconciled
 
 
+# A document whose first pass misses one of these is read a second time.
+KEY_FIELDS = {"identification_card": ("full_name", "identification_number")}
+
+
+def needs_second_pass(
+    fields: Sequence[ExtractedField],
+    document_type: str | None,
+    line_confidence: Callable[[str], float],
+    floor: float,
+) -> bool:
+    """Whether the first pass was marginal enough to be worth checking."""
+    keys = KEY_FIELDS.get(document_type or "", ())
+    return any(
+        (field.value is None and field.field in keys)
+        or (field.value is not None and line_confidence(field.value) < floor)
+        for field in fields
+    )
+
+
 def _read(field: str, lines: Sequence[str]) -> tuple[str | None, float]:
     labelled = _near_label(field, lines)
     if labelled is not None:

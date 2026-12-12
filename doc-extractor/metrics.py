@@ -25,3 +25,9 @@ FIELD_DISAGREEMENT_TOTAL = Counter(
     "Fields the two passes read differently, labelled by field.",
     ["field"],
 )
+
+SECOND_PASS_TOTAL = Counter(
+    "doc_extractor_second_passes_total",
+    "Documents read, labelled by whether the first pass needed checking.",
+    ["ran"],
+)

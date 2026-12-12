@@ -85,3 +85,24 @@ def test_rejects_an_image_with_too_many_pixels(url, monkeypatch):
     buffer = io.BytesIO()
     Image.new("RGB", (20, 20)).save(buffer, format="PNG")
     assert post(url, document(buffer.getvalue(), "image/png")) == 400
+
+
+class StubWorker:
+    def __init__(self, ready, healthy):
+        self.ready = ready
+        self.healthy = healthy
+
+
+@pytest.mark.parametrize(
+    "ready,healthy,status",
+    [(True, True, 200), (False, True, 503), (True, False, 503), (False, False, 503)],
+)
+def test_health_reports_ok_only_once_the_engine_is_warm_and_working(
+    url, monkeypatch, ready, healthy, status
+):
+    monkeypatch.setattr(server, "WORKER", StubWorker(ready, healthy))
+    try:
+        with urllib.request.urlopen(url.replace("/extract", "/health")) as response:
+            assert response.status == status
+    except urllib.error.HTTPError as error:
+        assert error.code == status

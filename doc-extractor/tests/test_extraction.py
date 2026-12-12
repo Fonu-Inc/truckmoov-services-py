@@ -3,7 +3,12 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from extraction import ExtractedField, extract_fields, reconcile  # noqa: E402
+from extraction import (  # noqa: E402
+    ExtractedField,
+    extract_fields,
+    needs_second_pass,
+    reconcile,
+)
 
 
 def field(fields, name):
@@ -225,3 +230,23 @@ class TestShape:
             "issued_on",
             "full_name",
         }
+
+
+class TestSecondPass:
+    ID_LINES = ["Surname", "ADEBAYO", "First Name", "OLUWASEUN", "NIN", "12345678901"]
+
+    def wants(self, lines, document_type="identification_card", confidence=0.99):
+        fields = extract_fields(lines, document_type)
+        return needs_second_pass(fields, document_type, lambda _value: confidence, 0.9)
+
+    def test_skips_it_when_the_key_fields_read_cleanly(self):
+        assert not self.wants(self.ID_LINES)
+
+    def test_runs_it_when_a_key_field_is_unread(self):
+        assert self.wants(self.ID_LINES[:4])
+
+    def test_runs_it_when_a_field_was_read_from_an_unsure_line(self):
+        assert self.wants(self.ID_LINES, confidence=0.6)
+
+    def test_does_not_ask_a_cac_certificate_for_a_name(self):
+        assert not self.wants(CAC_LINES, document_type="cac")

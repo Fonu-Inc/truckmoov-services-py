@@ -13,8 +13,15 @@ from prometheus_client import start_http_server
 
 import config
 import metrics
-from extraction import extract_fields, reconcile
-from ocr import ENGINE, UnsupportedDocumentError, engine_version, read_document
+from extraction import extract_fields, needs_second_pass, reconcile
+from ocr import (
+    ENGINE,
+    WORKER,
+    EngineUnavailableError,
+    UnsupportedDocumentError,
+    engine_version,
+    read_document,
+)
 from service_auth import (
     SERVICE_TOKEN_HEADER,
     ServiceTokenVerifier,
@@ -43,6 +50,8 @@ def _setup_logging() -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    # Paddle lowers the root level to WARNING when it loads.
+    logger.setLevel(level)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -50,7 +59,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - name fixed by BaseHTTPRequestHandler
         if self.path == "/health":
-            self._respond(200, {"status": "ok", "engine": ENGINE})
+            if not WORKER.healthy:
+                self._respond(503, {"status": "unhealthy", "engine": ENGINE})
+            elif not WORKER.ready:
+                self._respond(503, {"status": "starting", "engine": ENGINE})
+            else:
+                self._respond(200, {"status": "ok", "engine": ENGINE})
             return
         self._respond(404, {"message": "Not found"})
 
@@ -76,6 +90,10 @@ class Handler(BaseHTTPRequestHandler):
             metrics.EXTRACTION_TOTAL.labels(result="unsupported").inc()
             self._respond(400, {"message": str(error)})
             return
+        except EngineUnavailableError as error:
+            metrics.EXTRACTION_TOTAL.labels(result="failed").inc()
+            self._respond(503, {"message": str(error)})
+            return
         except Exception as error:  # noqa: BLE001 - reported, never raised at the caller
             metrics.EXTRACTION_TOTAL.labels(result="failed").inc()
             logger.error(f"extraction_failed:{error}")
@@ -89,12 +107,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _extract(self, payload: dict) -> dict:
         content = _decode(payload)
-        first, second = read_document(content, payload["mimeType"])
         document_type = payload["documentType"]
-        fields = reconcile(
-            extract_fields(first.lines, document_type),
-            extract_fields(second.lines, document_type),
-        )
+
+        def wants_second_pass(first) -> bool:
+            return needs_second_pass(
+                extract_fields(first.lines, document_type),
+                document_type,
+                first.confidence_of,
+                config.SECOND_PASS_BELOW,
+            )
+
+        first, second = read_document(content, payload["mimeType"], wants_second_pass)
+        fields = extract_fields(first.lines, document_type)
+        metrics.SECOND_PASS_TOTAL.labels(ran=str(second is not None).lower()).inc()
+        if second is not None:
+            fields = reconcile(fields, extract_fields(second.lines, document_type))
 
         for field in fields:
             if field.confidence == 0.0 and field.value is not None:
@@ -200,6 +227,7 @@ def main() -> None:
     if VERIFIER is None:
         logger.warning("doc_extractor_auth_disabled: AUTH_OPTIONAL is set")
 
+    WORKER.start()
     start_http_server(config.METRICS_PORT)
     server = ThreadingHTTPServer(("0.0.0.0", config.HTTP_PORT), Handler)
 
