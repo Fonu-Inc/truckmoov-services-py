@@ -2,8 +2,8 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 
 WORKDIR /app
 
-# PaddleOCR draws on libgl, libglib and libgomp at runtime; without them the model loads
-# and then fails on the first page it is given.
+# OpenCV and ONNX Runtime draw on libgl, libglib and libgomp at runtime; without them the
+# model loads and then fails on the first page it is given.
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libgl1 libglib2.0-0 libgomp1 && \
     rm -rf /var/lib/apt/lists/*
@@ -15,8 +15,7 @@ COPY server.py config.py extraction.py ocr.py metrics.py service_auth.py ./
 
 # Models baked in at build: the runtime user has no writable home to download to.
 ENV HOME=/app \
-    OMP_NUM_THREADS=2 \
-    MKL_NUM_THREADS=2
+    OMP_NUM_THREADS=2
 RUN python -c "from ocr import _build_engine; _build_engine()"
 
 ARG APP_USER=deploy

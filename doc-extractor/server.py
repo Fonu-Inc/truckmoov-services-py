@@ -50,8 +50,6 @@ def _setup_logging() -> None:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
-    # Paddle lowers the root level to WARNING when it loads.
-    logger.setLevel(level)
 
 
 class Handler(BaseHTTPRequestHandler):

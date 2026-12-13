@@ -4,8 +4,6 @@ HTTP_PORT: int = int(os.getenv("HTTP_PORT", "3006"))
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 METRICS_PORT: int = int(os.getenv("METRICS_PORT", "9091"))
 
-OCR_LANGUAGE: str = os.getenv("OCR_LANGUAGE", "en")
-
 # Beyond this a document is an upload mistake, not a certificate. Rendering
 # every page of a long PDF is also the easy way to exhaust the box.
 MAX_PAGES: int = int(os.getenv("MAX_PAGES", "5"))
@@ -49,4 +47,3 @@ ALLOWED_CALLERS: frozenset[str] = frozenset(
 SERVICE_AUTH_DEV_SECRET: str = os.getenv("SERVICE_AUTH_DEV_SECRET", "")
 AUTH_OPTIONAL: bool = _env_bool("AUTH_OPTIONAL", False)
 
-OCR_ENABLE_MKLDNN: bool = _env_bool("OCR_ENABLE_MKLDNN", False)

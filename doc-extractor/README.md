@@ -3,7 +3,7 @@
 Reads the fields off an onboarding document so the platform can check what a
 registry cannot answer: a utility bill, a request letter, a signature card.
 
-PaddleOCR, self-hosted. The documents passing through are identity documents —
+RapidOCR (the PP-OCR models on ONNX Runtime), self-hosted. The documents passing through are identity documents —
 CAC certificates, government IDs, utility bills — so they never leave our
 infrastructure, and only auth may call it: every request carries a projected
 Kubernetes service account token bound to the `doc-extractor` audience.
@@ -68,5 +68,4 @@ Other document types do not get these fields.
 | `BINARISE_THRESHOLD` | 160 | Exposure the second pass flattens to |
 | `SECOND_PASS_BELOW` | 0.9 | Line confidence under which the second pass runs |
 | `OCR_CPU_THREADS` | 2 | Inference threads |
-| `OCR_ENABLE_MKLDNN` | false | oneDNN acceleration on CPU; its cache grows with every line width |
 | `OCR_MAX_ENGINE_FAILURES` | 2 | Failed reads, after a rebuild each, before `/health` reports unhealthy |

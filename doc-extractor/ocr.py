@@ -1,13 +1,14 @@
-"""PaddleOCR, rendered documents, and the passes the reconciler needs.
+"""RapidOCR, rendered documents, and the passes the reconciler needs.
 
-PaddleOCR is deterministic for a given image, so running it twice over the same
+RapidOCR runs the PP-OCR models on ONNX Runtime. The Paddle framework kept memory
+for every new line width until the pod was killed; ONNX Runtime does not.
+
+The engine is deterministic for a given image, so running it twice over the same
 bytes proves nothing. The second pass is over a differently preprocessed
 rendering of the same page, which is what makes a disagreement mean the read
 was marginal rather than that the engine is random.
 
-Every Paddle call runs on one long-lived worker thread: the predictor carries
-oneDNN state bound to the thread that created it, and reusing it from another
-thread fails with "could not execute a primitive".
+Every call runs on one long-lived worker thread, so reads never compete for the 2 CPUs.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("doc-extractor.ocr")
 
-ENGINE = "paddleocr"
+ENGINE = "rapidocr"
 
 # One document at a time keeps rendered pages from piling up in memory.
 _LOCK = threading.Lock()
@@ -67,48 +68,26 @@ class OcrPass:
 def _build_engine():
     """Loads the models and runs one tiny read, so no request pays for either."""
     import numpy as np
-    from paddle import inference
-    from paddleocr import PaddleOCR
+    from rapidocr import RapidOCR
 
-    create_predictor = inference.create_predictor
-    if _has_onednn() and not config.OCR_ENABLE_MKLDNN:
-        # Paddle 3 turns oneDNN on by default and PaddleOCR never turns it off.
-        # Its per-shape cache grows with every new line width until the pod is killed.
-        def without_onednn(predictor_config):
-            predictor_config.disable_mkldnn()
-            predictor_config.set_cpu_math_library_num_threads(config.OCR_CPU_THREADS)
-            return create_predictor(predictor_config)
-
-        inference.create_predictor = without_onednn
-    try:
-        engine = PaddleOCR(
-            use_angle_cls=False,
-            lang=config.OCR_LANGUAGE,
-            # PaddleOCR applies cpu_threads only alongside oneDNN, which arm builds lack.
-            enable_mkldnn=config.OCR_ENABLE_MKLDNN and _has_onednn(),
-            cpu_threads=config.OCR_CPU_THREADS,
-            # Lines are padded to the widest in a batch; one wide line already costs ~1 GB.
-            rec_batch_num=1,
-            show_log=False,
-        )
-    finally:
-        inference.create_predictor = create_predictor
-    engine.ocr(np.full((64, 256, 3), 255, dtype=np.uint8), cls=False)
+    engine = RapidOCR(
+        params={
+            "Global.use_cls": False,
+            "Global.log_level": "warning",
+            "EngineConfig.onnxruntime.intra_op_num_threads": config.OCR_CPU_THREADS,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+    )
+    engine(np.full((64, 256, 3), 255, dtype=np.uint8))
     return engine
 
 
-def _has_onednn() -> bool:
-    from paddle import inference
-
-    return hasattr(inference.Config, "set_mkldnn_cache_capacity")
-
-
 def engine_version() -> str:
-    try:
-        import paddleocr
+    from importlib.metadata import PackageNotFoundError, version
 
-        return str(getattr(paddleocr, "__version__", "unknown"))
-    except Exception:  # pragma: no cover - only when the model is absent
+    try:
+        return version("rapidocr")
+    except PackageNotFoundError:  # pragma: no cover - only when the engine is absent
         return "unavailable"
 
 
@@ -223,13 +202,12 @@ def _read_pages(pages: Sequence[Image], binarised: bool) -> OcrPass:
         lines: list[str] = []
         confidences: list[float] = []
         for image in images:
-            for block in engine.ocr(image, cls=False) or []:
-                for entry in block or []:
-                    text, confidence = entry[1]
-                    text = text.strip()
-                    if text:
-                        lines.append(text)
-                        confidences.append(float(confidence))
+            result = engine(image)
+            for text, confidence in zip(result.txts or (), result.scores or ()):
+                text = text.strip()
+                if text:
+                    lines.append(text)
+                    confidences.append(float(confidence))
         return OcrPass(lines=lines, confidences=confidences)
 
     return WORKER.run(task)
