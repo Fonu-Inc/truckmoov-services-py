@@ -3,6 +3,9 @@ import os
 HTTP_PORT: int = int(os.getenv("HTTP_PORT", "3006"))
 LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")
 METRICS_PORT: int = int(os.getenv("METRICS_PORT", "9091"))
+# Holds tls.crt and tls.key. Unset outside the cluster, which leaves plain HTTP on HTTP_PORT.
+TLS_DIR: str = os.getenv("TLS_DIR", "")
+TLS_PORT: int = int(os.getenv("TLS_PORT", "8443"))
 
 # Beyond this a document is an upload mistake, not a certificate. Rendering
 # every page of a long PDF is also the easy way to exhaust the box.
@@ -46,4 +49,7 @@ ALLOWED_CALLERS: frozenset[str] = frozenset(
 )
 SERVICE_AUTH_DEV_SECRET: str = os.getenv("SERVICE_AUTH_DEV_SECRET", "")
 AUTH_OPTIONAL: bool = _env_bool("AUTH_OPTIONAL", False)
+
+# shortcut: only for the move to TLS, while auth may still use the plain port; delete afterwards.
+PLAIN_HTTP: bool = _env_bool("PLAIN_HTTP", False)
 

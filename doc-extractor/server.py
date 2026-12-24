@@ -3,6 +3,7 @@ import binascii
 import json
 import logging
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -216,6 +217,15 @@ def _decode(payload: dict) -> bytes:
     return content
 
 
+def tls_server(port: int) -> ThreadingHTTPServer:
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(f"{config.TLS_DIR}/tls.crt", f"{config.TLS_DIR}/tls.key")
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    # The handshake waits for the first read, in the request's own thread, so a silent caller cannot block the rest.
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    return server
+
+
 def main() -> None:
     _setup_logging()
 
@@ -232,7 +242,10 @@ def main() -> None:
 
     WORKER.start()
     start_http_server(config.METRICS_PORT)
-    server = ThreadingHTTPServer(("0.0.0.0", config.HTTP_PORT), Handler)
+    server = tls_server(config.TLS_PORT) if config.TLS_DIR else ThreadingHTTPServer(("0.0.0.0", config.HTTP_PORT), Handler)
+    if config.TLS_DIR and config.PLAIN_HTTP:
+        plain = ThreadingHTTPServer(("0.0.0.0", config.HTTP_PORT), Handler)
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
 
     def shutdown(*_args) -> None:
         logger.info("doc_extractor_stopping")
@@ -242,7 +255,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
 
-    logger.info(f"doc_extractor_listening:port={config.HTTP_PORT}")
+    logger.info(f"doc_extractor_listening:port={server.server_port}")
     server.serve_forever()
 
 

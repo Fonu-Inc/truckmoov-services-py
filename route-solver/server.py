@@ -6,6 +6,7 @@ import sys
 import time
 from concurrent import futures
 from datetime import UTC, datetime
+from pathlib import Path
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
@@ -193,7 +194,11 @@ def serve() -> None:
     health_servicer = health.HealthServicer()
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
     health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
-    server.add_insecure_port(f"[::]:{config.GRPC_PORT}")
+    if config.TLS_DIR:
+        pair = tuple(Path(config.TLS_DIR, name).read_bytes() for name in ("tls.key", "tls.crt"))
+        server.add_secure_port(f"[::]:{config.TLS_PORT}", grpc.ssl_server_credentials([pair]))
+    if config.PLAIN_PORT_OPEN:
+        server.add_insecure_port(f"[::]:{config.GRPC_PORT}")
     server.start()
     log.info("server started: port=%d", config.GRPC_PORT)
 

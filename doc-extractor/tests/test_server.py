@@ -2,6 +2,9 @@ import base64
 import io
 import json
 import os
+import socket
+import ssl
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -106,3 +109,21 @@ def test_health_reports_ok_only_once_the_engine_is_warm_and_working(
             assert response.status == status
     except urllib.error.HTTPError as error:
         assert error.code == status
+
+
+def test_serves_tls_and_a_silent_caller_does_not_block_others(tmp_path, monkeypatch):
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+         "-keyout", tmp_path / "tls.key", "-out", tmp_path / "tls.crt"],
+        check=True, capture_output=True,
+    )
+    monkeypatch.setattr(config, "TLS_DIR", str(tmp_path))
+    httpd = server.tls_server(0)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    trusted = ssl.create_default_context(cafile=tmp_path / "tls.crt")
+    with socket.create_connection(("localhost", httpd.server_port)):
+        with pytest.raises(urllib.error.HTTPError) as answer:
+            urllib.request.urlopen(f"https://localhost:{httpd.server_port}/nothing", context=trusted, timeout=5)
+    assert answer.value.code == 404
+    httpd.shutdown()
