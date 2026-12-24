@@ -4,6 +4,8 @@ WORKDIR /app
 
 # OpenCV and ONNX Runtime draw on libgl, libglib and libgomp at runtime; without them the
 # model loads and then fails on the first page it is given.
+# The build cache keeps old Debian packages; change the date to fetch current ones.
+ARG PATCHED_ON=2026-12-24
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libgl1 libglib2.0-0 libgomp1 && \
     rm -rf /var/lib/apt/lists/*
